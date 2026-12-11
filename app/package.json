@@ -1,0 +1,12 @@
+{
+  "name": "dikstra-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run --watch server.ts",
+    "start": "bun run server.ts"
+  },
+  "dependencies": {
+    "@opencode/sdk": "^2.5.1"
+  }
+}

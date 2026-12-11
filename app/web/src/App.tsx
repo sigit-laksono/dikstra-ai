@@ -1,0 +1,1112 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { AppShell } from "@astryxdesign/core/AppShell";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { CodeBlock } from "@astryxdesign/core/CodeBlock";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
+import { Drawer, DrawerHeader } from "@astryxdesign/core/Drawer";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import {
+  ChatLayoutScrollButton,
+  useChatStreamScroll,
+  type ChatComposerInputHandle,
+} from "@astryxdesign/core/Chat";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Icon } from "@astryxdesign/core/Icon";
+import { IconButton } from "@astryxdesign/core/IconButton";
+import { useContainerReveal } from "@astryxdesign/core/hooks";
+import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import {
+  SideNav,
+  SideNavHeading,
+  SideNavItem,
+  SideNavSection,
+} from "@astryxdesign/core/SideNav";
+import { HStack, Stack, VStack } from "@astryxdesign/core/Stack";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { TopNav } from "@astryxdesign/core/TopNav";
+import Composer from "./Composer.tsx";
+import { ThreadView, useThread } from "./Thread.tsx";
+import {
+  addWorkspace,
+  deleteSession,
+  fetchDiff,
+  fetchSessions,
+  fetchWorkspaces,
+  pickWorkspaceFolder,
+  setSessionArchived,
+} from "./api.ts";
+import type { DiffFile, SessionSummary, Workspace } from "./api.ts";
+import {
+  ArchiveIcon,
+  FolderIcon,
+  PlusIcon,
+  RestoreIcon,
+  TrashIcon,
+} from "./icons.tsx";
+
+// Key localStorage sama persis dengan UI lama supaya sesi/workspace terakhir
+// pengguna terbawa saat berganti UI (server yang sama, origin yang sama).
+const LS_SESSION = "dikstra.session";
+const LS_WORKSPACE = "dikstra.workspace";
+
+type BannerState = { status: "success" | "warning" | "error"; message: string };
+
+function diffTotals(files: DiffFile[]) {
+  let additions = 0;
+  let deletions = 0;
+  for (const f of files) {
+    additions += Number(f?.additions) || 0;
+    deletions += Number(f?.deletions) || 0;
+  }
+  return { additions, deletions };
+}
+
+function DiffFileRow({ file }: { file: DiffFile }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const status = file.status || "modified";
+  const letter = status === "added" ? "A" : status === "deleted" ? "D" : "M";
+  const variant =
+    status === "added" ? "success" : status === "deleted" ? "error" : "warning";
+  const rawPatch = file.patch ?? "";
+  const patch =
+    rawPatch.length > 50000 ? `${rawPatch.slice(0, 50000)}\n… (dipotong)` : rawPatch;
+  return (
+    <Collapsible
+      isOpen={isOpen}
+      onOpenChange={setIsOpen}
+      trigger={
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Badge label={letter} variant={variant} />
+          <Text type="supporting">{file.file || "?"}</Text>
+          <Text type="supporting" color="secondary">
+            {`+${Number(file.additions) || 0} −${Number(file.deletions) || 0}${
+              file.more ? " (patch dipotong)" : ""
+            }`}
+          </Text>
+        </HStack>
+      }
+    >
+      <CodeBlock
+        code={patch || "(patch kosong)"}
+        language="diff"
+        size="sm"
+        hasCopyButton={false}
+        hasLanguageLabel={false}
+        isWrapped
+      />
+    </Collapsible>
+  );
+}
+
+type SessionGroup = {
+  key: string;
+  ws: Workspace | null;
+  name: string;
+  items: SessionSummary[];
+};
+
+function normalizeDirKey(p: string | null | undefined): string {
+  return typeof p === "string"
+    ? p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+    : "";
+}
+
+function sessionTitle(s: SessionSummary): string {
+  return s.title?.trim() || "Tanpa judul";
+}
+
+function basenameOf(dir: string): string {
+  return dir.split(/[\\/]/).filter(Boolean).pop() || "Default workspace";
+}
+
+function relativeTime(ms: number): string {
+  const diff = Date.now() - ms;
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "baru saja";
+  if (min < 60) return `${min} mnt lalu`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} jam lalu`;
+  return `${Math.floor(h / 24)} hari lalu`;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function SessionNavItem({
+  session,
+  isArchived,
+  isSelected,
+  isBusy,
+  onOpen,
+  onToggleArchived,
+  onRequestDelete,
+}: {
+  session: SessionSummary;
+  isArchived: boolean;
+  isSelected: boolean;
+  isBusy: boolean;
+  onOpen: (session: SessionSummary) => void;
+  onToggleArchived: (session: SessionSummary, archived: boolean) => void;
+  onRequestDelete: (session: SessionSummary) => void;
+}) {
+  // Aksi baris tetap terpasang & bisa di-Tab, muncul saat hover/fokus baris
+  // (pola resmi Astryx untuk nav item).
+  const { getContainerProps, getContentRevealProps } = useContainerReveal();
+  const title = sessionTitle(session);
+
+  return (
+    <Stack {...getContainerProps({})}>
+      <SideNavItem
+        label={title}
+        size="sm"
+        isSelected={isSelected}
+        onClick={() => onOpen(session)}
+        endContent={
+          <Text type="supporting" color="secondary">
+            {isArchived ? "diarsipkan" : relativeTime(session.updated)}
+          </Text>
+        }
+        actions={
+          <span {...getContentRevealProps()}>
+            <HStack gap={0.5}>
+              <IconButton
+                label={
+                  isArchived
+                    ? `Pulihkan sesi "${title}"`
+                    : `Arsipkan sesi "${title}"`
+                }
+                tooltip={isArchived ? "Pulihkan sesi" : "Arsipkan sesi"}
+                icon={<Icon icon={isArchived ? RestoreIcon : ArchiveIcon} />}
+                variant="ghost"
+                size="sm"
+                isLoading={isBusy}
+                onClick={() => onToggleArchived(session, !isArchived)}
+              />
+              <IconButton
+                label={`Hapus sesi "${title}"`}
+                tooltip="Hapus sesi"
+                icon={<Icon icon={TrashIcon} />}
+                variant="ghost"
+                size="sm"
+                isLoading={isBusy}
+                onClick={() => onRequestDelete(session)}
+              />
+            </HStack>
+          </span>
+        }
+      />
+    </Stack>
+  );
+}
+
+export default function App() {
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [archivedSessions, setArchivedSessions] = useState<SessionSummary[]>([]);
+  const [showArchived, setShowArchived] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [selectedWorkspace, setSelectedWorkspace] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(new Set());
+  const [banner, setBanner] = useState<BannerState | null>(null);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<SessionSummary | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [composerBusy, setComposerBusy] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [diffFiles, setDiffFiles] = useState<DiffFile[]>([]);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [revertAction, setRevertAction] = useState<"commit" | "clear" | null>(null);
+  const [draftCommand, setDraftCommand] = useState<{
+    seq: number;
+    type: "setIfEmpty" | "clearIfEquals";
+    text: string;
+  } | null>(null);
+  const draftCommandSeqRef = useRef(0);
+  const pushDraftCommand = useCallback(
+    (type: "setIfEmpty" | "clearIfEquals", text: string) => {
+      setDraftCommand({ seq: ++draftCommandSeqRef.current, type, text });
+    },
+    [],
+  );
+
+  // Scroll thread digerakkan useChatStreamScroll atas LayoutContent (container scroll-nya).
+  const threadScrollRef = useRef<HTMLDivElement | null>(null);
+  const streamScroll = useChatStreamScroll({ scrollRef: threadScrollRef });
+  const composerInputRef = useRef<ChatComposerInputHandle | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+
+  const [wsFormOpen, setWsFormOpen] = useState(false);
+  const [wsPath, setWsPath] = useState("");
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [wsNote, setWsNote] = useState<string | null>(null);
+  const [wsBusy, setWsBusy] = useState<"add" | "pick" | null>(null);
+
+  const reloadSessions = useCallback(async () => {
+    const [active, archived] = await Promise.all([
+      fetchSessions(false),
+      fetchSessions(true),
+    ]);
+    setSessions(active);
+    setArchivedSessions(archived);
+    if (archived.length === 0) setShowArchived(false);
+    return { active, archived };
+  }, []);
+
+  // Muat awal: workspace + sesi, lalu pulihkan sesi terakhir dari
+  // localStorage (perilaku lama) dan sinkronkan pilihan workspace-nya.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [wsList, active, archived] = await Promise.all([
+          fetchWorkspaces(),
+          fetchSessions(false),
+          fetchSessions(true),
+        ]);
+        if (cancelled) return;
+        setWorkspaces(wsList);
+        setSessions(active);
+        setArchivedSessions(archived);
+
+        const defaultWs = wsList.find((w) => w.isDefault) ?? wsList[0] ?? null;
+        const savedWsPath = localStorage.getItem(LS_WORKSPACE);
+        const savedWs = savedWsPath
+          ? wsList.find((w) => normalizeDirKey(w.path) === normalizeDirKey(savedWsPath))
+          : undefined;
+        let initialSelected = savedWs?.path ?? defaultWs?.path ?? null;
+
+        const savedSessionId = localStorage.getItem(LS_SESSION);
+        const savedSession = savedSessionId
+          ? active.find((s) => s.id === savedSessionId)
+          : undefined;
+        if (savedSession) {
+          setActiveSessionId(savedSession.id);
+          const sessionWs = wsList.find(
+            (w) => normalizeDirKey(w.path) === normalizeDirKey(savedSession.directory),
+          );
+          if (sessionWs) {
+            initialSelected = sessionWs.path;
+            localStorage.setItem(LS_WORKSPACE, sessionWs.path);
+          }
+        }
+        setSelectedWorkspace(initialSelected);
+      } catch (err) {
+        if (!cancelled) {
+          setBanner({
+            status: "error",
+            message: `Gagal memuat workspace/sesi: ${errorMessage(err)}`,
+          });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const defaultWorkspace =
+    workspaces.find((w) => w.isDefault) ?? workspaces[0] ?? null;
+  const selectedWorkspaceView =
+    (selectedWorkspace
+      ? workspaces.find(
+          (w) => normalizeDirKey(w.path) === normalizeDirKey(selectedWorkspace),
+        )
+      : undefined) ??
+    defaultWorkspace;
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ?? null;
+  const crumb = activeSession ? sessionTitle(activeSession) : "Chat baru";
+
+  const groups = useMemo<SessionGroup[]>(() => {
+    const byKey = new Map<string, SessionGroup>();
+    const list: SessionGroup[] = [];
+    for (const ws of workspaces) {
+      const g: SessionGroup = {
+        key: normalizeDirKey(ws.path),
+        ws,
+        name: ws.name || ws.path,
+        items: [],
+      };
+      list.push(g);
+      byKey.set(g.key, g);
+    }
+    for (const s of sessions) {
+      const ws =
+        workspaces.find(
+          (w) => normalizeDirKey(w.path) === normalizeDirKey(s.directory),
+        ) ?? null;
+      const key = ws ? normalizeDirKey(ws.path) : normalizeDirKey(s.directory) || "default";
+      let g = byKey.get(key);
+      if (!g) {
+        g = { key, ws: null, name: basenameOf(s.directory), items: [] };
+        list.push(g);
+        byKey.set(key, g);
+      }
+      g.items.push(s);
+    }
+    return list;
+  }, [workspaces, sessions]);
+
+  const selectWorkspacePath = (path: string) => {
+    setSelectedWorkspace(path);
+    localStorage.setItem(LS_WORKSPACE, path);
+  };
+
+  const syncSelectedToSession = (session: SessionSummary) => {
+    const ws = workspaces.find(
+      (w) => normalizeDirKey(w.path) === normalizeDirKey(session.directory),
+    );
+    if (ws) selectWorkspacePath(ws.path);
+  };
+
+  const resetToNewChat = () => {
+    setActiveSessionId(null);
+    localStorage.removeItem(LS_SESSION);
+  };
+
+  const handleNewChat = () => {
+    if (composerBusy) {
+      setBanner({
+        status: "warning",
+        message: "Tunggu run selesai atau tekan Stop sebelum memulai chat baru.",
+      });
+      return;
+    }
+    resetToNewChat();
+    reloadSessions().catch((err: unknown) => {
+      setBanner({
+        status: "error",
+        message: `Gagal memuat ulang daftar sesi: ${errorMessage(err)}`,
+      });
+    });
+  };
+
+  const openSession = (session: SessionSummary) => {
+    setActiveSessionId(session.id);
+    localStorage.setItem(LS_SESSION, session.id);
+    syncSelectedToSession(session);
+  };
+
+  // Dipanggil composer saat prompt pertama membuat sesi baru (POST /api/session).
+  const handleSessionCreated = (sessionID: string, directory: string) => {
+    setActiveSessionId(sessionID);
+    localStorage.setItem(LS_SESSION, sessionID);
+    const ws = workspaces.find(
+      (w) => normalizeDirKey(w.path) === normalizeDirKey(directory),
+    );
+    if (ws) selectWorkspacePath(ws.path);
+    reloadSessions().catch((err: unknown) => {
+      setBanner({
+        status: "error",
+        message: `Gagal memuat ulang daftar sesi: ${errorMessage(err)}`,
+      });
+    });
+  };
+
+  // Event SSE yang mengubah daftar sesi (dibagikan thread hook): refresh daftar,
+  // dan bila sesi aktif yang diarsipkan/dihapus dari tempat lain, balik ke chat baru.
+  const handleSessionListEvent = useCallback(
+    (type: string, sid: string | null) => {
+      if (
+        sid &&
+        sid === activeSessionIdRef.current &&
+        (type === "session.archived" || type === "session.deleted")
+      ) {
+        resetToNewChat();
+      }
+      reloadSessions().catch((err: unknown) => {
+        setBanner({
+          status: "error",
+          message: `Gagal memuat ulang daftar sesi: ${errorMessage(err)}`,
+        });
+      });
+    },
+    [reloadSessions],
+  );
+
+  // Satu-satunya langganan SSE per app hidup di hook ini (thread + status busy).
+  const thread = useThread(activeSessionId, {
+    onBusyChange: setComposerBusy,
+    onSessionListEvent: handleSessionListEvent,
+    onBanner: (message, status) => setBanner({ status, message }),
+    onStagePrompt: (text) => pushDraftCommand("setIfEmpty", text),
+    onRevertClearedPrompt: (text) => pushDraftCommand("clearIfEquals", text),
+    onRevertChanged: () => {
+      reloadSessions().catch((err: unknown) => {
+        setBanner({
+          status: "error",
+          message: `Gagal memuat ulang daftar sesi: ${errorMessage(err)}`,
+        });
+      });
+    },
+  });
+
+  // Staged revert selalu disinkronkan dari ringkasan sesi server (sumber
+  // kebenaran saat sesi dibuka/reload), bukan hanya dari memori lokal.
+  const threadRef = useRef(thread);
+  threadRef.current = thread;
+  const activeRevertKey = activeSession?.revert
+    ? `${activeSession.revert.messageID}:${activeSession.revert.files?.length ?? 0}`
+    : null;
+  useEffect(() => {
+    threadRef.current.syncStagedFromSession(
+      activeSessionId,
+      activeSession?.revert ?? null,
+    );
+    // activeSession sengaja tidak di deps: identitas objek berubah tiap muat
+    // ulang daftar sesi, kuncinya adalah messageID + jumlah file revert.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId, activeRevertKey]);
+
+  /* ---------- panel Changes (milestone 5) ---------- */
+
+  const diffContextRef = useRef({
+    staged: thread.stagedRevert,
+    userIDs: thread.userMessageIDs,
+  });
+  diffContextRef.current = {
+    staged: thread.stagedRevert,
+    userIDs: thread.userMessageIDs,
+  };
+  const diffSeqRef = useRef(0);
+
+  const refreshDiff = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) {
+      setDiffFiles([]);
+      setDiffError(null);
+      return;
+    }
+    const seq = ++diffSeqRef.current;
+    setDiffLoading(true);
+    try {
+      // Diff plain hanya mencakup turn terakhir; pakai range pesan pertama →
+      // terakhir buat total satu sesi. Selama revert staged, batasi sampai
+      // pesan user sebelum titik rollback.
+      const { staged, userIDs } = diffContextRef.current;
+      const from = userIDs[0];
+      let files: DiffFile[] = [];
+      if (staged) {
+        const idx = userIDs.indexOf(staged.messageID);
+        if (idx === 0) {
+          if (seq === diffSeqRef.current) setDiffFiles([]);
+          return;
+        }
+        const to = idx > 0 ? userIDs[idx - 1] : userIDs[userIDs.length - 1];
+        if (!to) {
+          if (seq === diffSeqRef.current) setDiffFiles([]);
+          return;
+        }
+        const data = await fetchDiff(sid, { from, to });
+        files = Array.isArray(data) ? data : [];
+      } else {
+        // Tanpa `to`, SDK hanya mengembalikan satu turn — total sesi perlu
+        // rentang pesan user pertama → terakhir.
+        const data = await fetchDiff(sid, {
+          from,
+          to: userIDs[userIDs.length - 1],
+        });
+        files = Array.isArray(data) ? data : [];
+      }
+      if (seq !== diffSeqRef.current || sid !== activeSessionIdRef.current) return;
+      setDiffFiles(files);
+      setDiffError(null);
+    } catch (err) {
+      if (seq !== diffSeqRef.current || sid !== activeSessionIdRef.current) return;
+      setDiffError(errorMessage(err));
+    } finally {
+      if (seq === diffSeqRef.current) setDiffLoading(false);
+    }
+  }, []);
+
+  // Ganti sesi: panel ditutup & diff dikosongkan (perilaku lama), tanpa
+  // memicu ulang sesi apa pun.
+  useEffect(() => {
+    setChangesOpen(false);
+    setDiffFiles([]);
+    setDiffError(null);
+    diffSeqRef.current++;
+  }, [activeSessionId]);
+
+  // Diff dimuat ulang setelah riwayat selesai dimuat & setelah run selesai —
+  // melewatkan saat busy, persis refreshDiff lama.
+  const stagedMessageID = thread.stagedRevert?.messageID ?? null;
+  const prevLoadingForDiffRef = useRef(false);
+  const prevBusyForDiffRef = useRef(false);
+  useEffect(() => {
+    const wasLoading = prevLoadingForDiffRef.current;
+    prevLoadingForDiffRef.current = thread.isLoadingHistory;
+    const wasBusy = prevBusyForDiffRef.current;
+    prevBusyForDiffRef.current = composerBusy;
+    if (!activeSessionId || composerBusy) return;
+    const historyDone = wasLoading && !thread.isLoadingHistory;
+    const runDone = wasBusy && !composerBusy;
+    if (historyDone || runDone) void refreshDiff();
+  }, [activeSessionId, composerBusy, thread.isLoadingHistory, refreshDiff]);
+
+  useEffect(() => {
+    if (!activeSessionId || composerBusy) return;
+    void refreshDiff();
+  }, [activeSessionId, stagedMessageID, composerBusy, refreshDiff]);
+
+  // Daftar pesan user baru tersedia (entries ter-flush setelah riwayat dimuat):
+  // rentang from/to diff bergantung padanya.
+  const userIDsKey = thread.userMessageIDs.join(",");
+  useEffect(() => {
+    if (!activeSessionId || composerBusy || thread.isLoadingHistory) return;
+    if (!userIDsKey) return;
+    void refreshDiff();
+  }, [
+    activeSessionId,
+    composerBusy,
+    thread.isLoadingHistory,
+    userIDsKey,
+    refreshDiff,
+  ]);
+
+  const toggleChanges = () => {
+    if (!activeSessionId || composerBusy) return;
+    const next = !changesOpen;
+    setChangesOpen(next);
+    if (next) void refreshDiff();
+  };
+
+  const handleCommitRevert = async () => {
+    setRevertAction("commit");
+    try {
+      await thread.commitRevert();
+    } finally {
+      setRevertAction(null);
+    }
+  };
+
+  const handleClearRevert = async () => {
+    setRevertAction("clear");
+    try {
+      await thread.clearRevert();
+    } finally {
+      setRevertAction(null);
+    }
+  };
+
+  const handleGroupClick = (group: SessionGroup) => {
+    if (!group.ws) return;
+    if (group.ws.exists === false) {
+      setBanner({
+        status: "warning",
+        message: `Folder workspace tidak ditemukan: ${group.ws.path}`,
+      });
+      return;
+    }
+    selectWorkspacePath(group.ws.path);
+  };
+
+  const setGroupCollapsed = (key: string, isCollapsed: boolean) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (isCollapsed) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+
+  const applyAddedWorkspace = async (ws: Workspace) => {
+    setWsFormOpen(false);
+    setWsPath("");
+    setWsError(null);
+    setWsNote(null);
+    try {
+      setWorkspaces(await fetchWorkspaces());
+    } catch {
+      setWorkspaces((prev) =>
+        prev.some((w) => normalizeDirKey(w.path) === normalizeDirKey(ws.path))
+          ? prev
+          : [...prev, ws],
+      );
+    }
+    selectWorkspacePath(ws.path);
+  };
+
+  const addFromPath = async () => {
+    const path = wsPath.trim();
+    if (!path) {
+      setWsError("Ketik path folder dulu.");
+      return;
+    }
+    setWsBusy("add");
+    setWsError(null);
+    try {
+      const ws = await addWorkspace(path);
+      await applyAddedWorkspace(ws);
+    } catch (err) {
+      // Error dari server ditampilkan apa adanya di bawah input.
+      setWsError(errorMessage(err));
+    } finally {
+      setWsBusy(null);
+    }
+  };
+
+  const pickFolder = async () => {
+    setWsBusy("pick");
+    setWsError(null);
+    setWsNote("Menunggu pilihan folder di dialog Windows…");
+    try {
+      const ws = await pickWorkspaceFolder();
+      if (!ws) {
+        setWsNote("Pemilihan folder dibatalkan.");
+        return;
+      }
+      await applyAddedWorkspace(ws);
+    } catch (err) {
+      setWsNote(null);
+      setWsError(errorMessage(err));
+    } finally {
+      setWsBusy(null);
+    }
+  };
+
+  const toggleSessionArchived = async (session: SessionSummary, archived: boolean) => {
+    setBusySessionId(session.id);
+    try {
+      await setSessionArchived(session.id, archived);
+      if (archived && session.id === activeSessionId) resetToNewChat();
+      await reloadSessions();
+    } catch (err) {
+      setBanner({
+        status: "error",
+        message: `Gagal ${archived ? "mengarsipkan" : "memulihkan"} sesi: ${errorMessage(err)}`,
+      });
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
+  const handleDeleteConfirmed = async () => {
+    const session = pendingDelete;
+    if (!session) return;
+    setIsDeleting(true);
+    try {
+      await deleteSession(session.id);
+      if (session.id === activeSessionId) resetToNewChat();
+      setPendingDelete(null);
+      await reloadSessions();
+    } catch (err) {
+      setPendingDelete(null);
+      setBanner({
+        status: "error",
+        message: `Gagal menghapus sesi: ${errorMessage(err)}`,
+      });
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  return (
+    <>
+      <AppShell
+        contentPadding={0}
+        banner={
+          banner ? (
+            <Banner
+              status={banner.status}
+              title={banner.message}
+              isDismissable
+              dismissLabel="Tutup"
+              onDismiss={() => setBanner(null)}
+            />
+          ) : undefined
+        }
+        topNav={
+          <TopNav
+            label="Navigasi utama"
+            startContent={<Text weight="semibold">{crumb}</Text>}
+            endContent={
+              <Button
+                label="Changes"
+                variant="secondary"
+                size="sm"
+                isDisabled={!activeSessionId || composerBusy}
+                tooltip={
+                  !activeSessionId
+                    ? "Pilih atau buat sesi dulu"
+                    : composerBusy
+                      ? "Tunggu run selesai atau tekan Stop"
+                      : "Lihat perubahan file sesi ini"
+                }
+                endContent={
+                  diffFiles.length > 0 ? (
+                    <Badge
+                      label={`${diffFiles.length} · +${diffTotals(diffFiles).additions} −${diffTotals(diffFiles).deletions}`}
+                    />
+                  ) : undefined
+                }
+                onClick={toggleChanges}
+              />
+            }
+          />
+        }
+        sideNav={
+          <SideNav
+            aria-label="Sesi dan workspace"
+            header={
+              <SideNavHeading
+                heading="Dikstra"
+                subheading="chat spike · opencode sdk"
+              />
+            }
+            topContent={
+              <VStack gap={3}>
+                <Button
+                  label="Chat baru"
+                  variant="primary"
+                  icon={<Icon icon={PlusIcon} />}
+                  width="100%"
+                  onClick={handleNewChat}
+                />
+                <HStack justify="between" vAlign="center">
+                  <Text type="label" color="secondary">
+                    Workspaces
+                  </Text>
+                  <IconButton
+                    label="Tambah workspace"
+                    tooltip="Tambah workspace"
+                    icon={<Icon icon={PlusIcon} />}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setWsFormOpen((open) => !open);
+                      setWsError(null);
+                    }}
+                  />
+                </HStack>
+                {wsFormOpen && (
+                  <VStack gap={2}>
+                    <TextInput
+                      label="Path folder workspace"
+                      value={wsPath}
+                      onChange={(value) => {
+                        setWsPath(value);
+                        if (wsError) setWsError(null);
+                      }}
+                      placeholder="C:\Projects\app"
+                      description="Folder terpilih jadi tempat chat baru bekerja."
+                      status={
+                        wsError ? { type: "error", message: wsError } : undefined
+                      }
+                      isDisabled={wsBusy !== null}
+                      hasAutoFocus
+                      onEnter={() => {
+                        void addFromPath();
+                      }}
+                    />
+                    <HStack gap={1.5} wrap="wrap">
+                      <Button
+                        label="Pilih folder…"
+                        variant="secondary"
+                        size="sm"
+                        isLoading={wsBusy === "pick"}
+                        isDisabled={wsBusy !== null && wsBusy !== "pick"}
+                        onClick={() => {
+                          void pickFolder();
+                        }}
+                      />
+                      <Button
+                        label="Tambah"
+                        variant="primary"
+                        size="sm"
+                        isLoading={wsBusy === "add"}
+                        isDisabled={wsBusy !== null && wsBusy !== "add"}
+                        onClick={() => {
+                          void addFromPath();
+                        }}
+                      />
+                      <Button
+                        label="Batal"
+                        variant="ghost"
+                        size="sm"
+                        isDisabled={wsBusy !== null}
+                        onClick={() => {
+                          setWsFormOpen(false);
+                          setWsPath("");
+                          setWsError(null);
+                          setWsNote(null);
+                        }}
+                      />
+                    </HStack>
+                    {wsNote && (
+                      <Text type="supporting" color="secondary">
+                        {wsNote}
+                      </Text>
+                    )}
+                  </VStack>
+                )}
+              </VStack>
+            }
+            footer={
+              archivedSessions.length > 0 ? (
+                <Button
+                  label={
+                    showArchived
+                      ? "Sembunyikan arsip"
+                      : `Arsip (${archivedSessions.length})`
+                  }
+                  variant="ghost"
+                  size="sm"
+                  width="100%"
+                  onClick={() => setShowArchived((show) => !show)}
+                />
+              ) : undefined
+            }
+          >
+            {groups.length === 0 && (
+              <Text type="supporting" color="secondary">
+                Belum ada percakapan.
+              </Text>
+            )}
+            {groups.map((group) => (
+              <SideNavItem
+                key={group.key}
+                label={group.name}
+                icon={FolderIcon}
+                isSelected={
+                  !!group.ws &&
+                  !!selectedWorkspace &&
+                  normalizeDirKey(group.ws.path) ===
+                    normalizeDirKey(selectedWorkspace)
+                }
+                onClick={() => handleGroupClick(group)}
+                endContent={
+                  group.ws && group.ws.exists === false ? (
+                    <Badge label="missing" variant="warning" />
+                  ) : undefined
+                }
+                collapsible={{
+                  isCollapsed: collapsedGroups.has(group.key),
+                  onCollapsedChange: (isCollapsed) =>
+                    setGroupCollapsed(group.key, isCollapsed),
+                }}
+              >
+                {group.items.length > 0
+                  ? group.items.map((session) => (
+                      <SessionNavItem
+                        key={session.id}
+                        session={session}
+                        isArchived={false}
+                        isSelected={session.id === activeSessionId}
+                        isBusy={busySessionId === session.id}
+                        onOpen={openSession}
+                        onToggleArchived={(s, archived) => {
+                          void toggleSessionArchived(s, archived);
+                        }}
+                        onRequestDelete={setPendingDelete}
+                      />
+                    ))
+                  : undefined}
+              </SideNavItem>
+            ))}
+            {showArchived && archivedSessions.length > 0 && (
+              <>
+                <Divider />
+                <SideNavSection title="Diarsipkan">
+                  {archivedSessions.map((session) => (
+                    <SessionNavItem
+                      key={session.id}
+                      session={session}
+                      isArchived
+                      isSelected={session.id === activeSessionId}
+                      isBusy={busySessionId === session.id}
+                      onOpen={openSession}
+                      onToggleArchived={(s, archived) => {
+                        void toggleSessionArchived(s, archived);
+                      }}
+                      onRequestDelete={setPendingDelete}
+                    />
+                  ))}
+                </SideNavSection>
+              </>
+            )}
+          </SideNav>
+        }
+      >
+        <Layout
+          height="fill"
+          contentWidth={768}
+          content={
+            <LayoutContent padding={6} ref={threadScrollRef} label="Percakapan">
+              <VStack gap={4}>
+                {activeSession && (
+                  <Heading level={1}>{sessionTitle(activeSession)}</Heading>
+                )}
+                <ThreadView
+                  sessionID={activeSessionId}
+                  thread={thread}
+                  streamScroll={streamScroll}
+                  onFocusComposer={() => composerInputRef.current?.focus()}
+                />
+              </VStack>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter>
+              <VStack gap={2}>
+                {!thread.isConnected && (
+                  <Banner
+                    status="warning"
+                    title="Terputus. Menyambung ulang…"
+                    description="Langkah yang terlewat akan muncul kembali begitu tersambung."
+                  />
+                )}
+                {thread.stagedRevert && (
+                  <Banner
+                    status="warning"
+                    title="Rollback sementara"
+                    description={`Sudah diterapkan ke sebelum pesan terpilih — ${thread.stagedRevert.files.length} file dikembalikan (+${diffTotals(thread.stagedRevert.files).additions} −${diffTotals(thread.stagedRevert.files).deletions} dibatalkan). Klik Commit untuk mengunci, atau Batalkan untuk memulihkan semuanya.`}
+                    endContent={
+                      <HStack gap={1.5}>
+                        <Button
+                          label="Commit revert"
+                          variant="primary"
+                          size="sm"
+                          isLoading={revertAction === "commit"}
+                          isDisabled={revertAction !== null || composerBusy}
+                          onClick={() => void handleCommitRevert()}
+                        />
+                        <Button
+                          label="Batalkan"
+                          variant="secondary"
+                          size="sm"
+                          isLoading={revertAction === "clear"}
+                          isDisabled={revertAction !== null || composerBusy}
+                          onClick={() => void handleClearRevert()}
+                        />
+                      </HStack>
+                    }
+                  />
+                )}
+                {thread.entries.length > 0 && streamScroll.isScrolledUp && (
+                  <HStack justify="center">
+                    <ChatLayoutScrollButton
+                      isVisible
+                      label="Pesan terbaru"
+                      onClick={() => streamScroll.scrollToBottom()}
+                    />
+                  </HStack>
+                )}
+                <Composer
+                  sessionID={activeSessionId}
+                  sessionAgent={activeSession?.agent ?? null}
+                  sessionModel={activeSession?.model ?? null}
+                  workspaces={workspaces}
+                  selectedWorkspace={selectedWorkspaceView}
+                  onSelectWorkspace={selectWorkspacePath}
+                  onOpenAddWorkspaceForm={() => {
+                    setWsFormOpen(true);
+                    setWsError(null);
+                  }}
+                  onSessionCreated={handleSessionCreated}
+                  isBusy={composerBusy}
+                  inputHandleRef={composerInputRef}
+                  onOptimisticUserMessage={thread.addOptimisticUser}
+                  onConfirmOptimisticUserMessage={thread.confirmOptimisticUser}
+                  onRemoveOptimisticUserMessage={thread.removeEntry}
+                  queuedItems={thread.inboxItems}
+                  onCancelQueuedItem={(id) => {
+                    void thread.cancelInboxItem(id);
+                  }}
+                  onEnqueueQueuedItem={thread.enqueueQueuedItem}
+                  hasStagedRevert={thread.stagedRevert !== null}
+                  onCommitStagedRevertBeforeSend={thread.commitStagedRevertCore}
+                  draftCommand={draftCommand}
+                />
+              </VStack>
+            </LayoutFooter>
+          }
+        />
+      </AppShell>
+      <Drawer
+        isOpen={changesOpen}
+        onOpenChange={setChangesOpen}
+        label="Perubahan sesi"
+        side="end"
+        width={460}
+        hasScrim={false}
+      >
+        <Layout
+          header={
+            <DrawerHeader
+              title="Perubahan sesi"
+              subtitle={
+                diffFiles.length > 0
+                  ? `${diffFiles.length} file · +${diffTotals(diffFiles).additions} −${diffTotals(diffFiles).deletions}`
+                  : "Diff file sesi ini"
+              }
+              onOpenChange={setChangesOpen}
+              endContent={
+                <Button
+                  label="Muat ulang"
+                  variant="secondary"
+                  size="sm"
+                  isLoading={diffLoading}
+                  isDisabled={composerBusy || !activeSessionId}
+                  onClick={() => {
+                    if (!composerBusy) void refreshDiff();
+                  }}
+                />
+              }
+            />
+          }
+          content={
+            <LayoutContent label="Perubahan sesi">
+              <VStack gap={3}>
+                {diffError && (
+                  <Banner
+                    status="error"
+                    title={diffError}
+                    description="Panel mempertahankan data terakhir yang berhasil dimuat. Coba Muat ulang."
+                  />
+                )}
+                {diffLoading && diffFiles.length === 0 ? (
+                  <Text type="supporting" color="secondary">
+                    Memuat perubahan…
+                  </Text>
+                ) : diffFiles.length === 0 ? (
+                  <EmptyState
+                    title="Tidak ada perubahan"
+                    description="Belum ada perubahan file di sesi ini."
+                  />
+                ) : (
+                  diffFiles.map((f) => <DiffFileRow key={f.file} file={f} />)
+                )}
+                <Text type="supporting" color="secondary">
+                  Diff &amp; revert file hanya berfungsi di folder Git repository.
+                </Text>
+              </VStack>
+            </LayoutContent>
+          }
+        />
+      </Drawer>
+      <AlertDialog
+        isOpen={pendingDelete !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen && !isDeleting) setPendingDelete(null);
+        }}
+        title={
+          pendingDelete ? `Hapus "${sessionTitle(pendingDelete)}"?` : "Hapus sesi?"
+        }
+        description="Sesi ini akan dihapus permanen dan tidak bisa dibatalkan."
+        actionLabel="Hapus"
+        cancelLabel="Batal"
+        isActionLoading={isDeleting}
+        onAction={() => handleDeleteConfirmed()}
+      />
+    </>
+  );
+}

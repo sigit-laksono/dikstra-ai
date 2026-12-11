@@ -1,0 +1,935 @@
+import { OpenCode } from "@opencode/sdk"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { basename, join, relative, resolve, sep } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const WORKSPACE = join(import.meta.dir, "workspace")
+mkdirSync(WORKSPACE, { recursive: true })
+
+// Snapshot OpenCode (yang dipakai session diff + revert) hanya dibuat di dalam Git repository.
+// Tanpa repo, revert hanya memutar balik percakapan dan tidak bisa memulihkan file.
+if (!existsSync(join(WORKSPACE, ".git"))) {
+  try {
+    execFileSync("git", ["init", "-q", WORKSPACE], { stdio: "pipe" })
+    execFileSync("git", ["-C", WORKSPACE, "config", "user.email", "dikstra@localhost"], { stdio: "pipe" })
+    execFileSync("git", ["-C", WORKSPACE, "config", "user.name", "Dikstra"], { stdio: "pipe" })
+    console.log("workspace: git repository diinisialisasi (untuk snapshot diff/revert)")
+  } catch {
+    console.warn("workspace: git tidak tersedia — diff/revert tidak bisa memulihkan file")
+  }
+}
+
+const DATA = join(import.meta.dir, "data")
+mkdirSync(DATA, { recursive: true })
+
+const opencode = await OpenCode.create({ database: { path: join(DATA, "opencode.db") } })
+
+// Registry workspace: folder proyek yang boleh dipakai session bekerja.
+// Default workspace = app/workspace (selalu ada). Workspace lain ditambahkan
+// user lewat UI (path manual / dialog folder Windows) dan disimpan di
+// data/workspaces.json. Session dibuat di directory workspace terpilih;
+// /api/files dan validasi @mention mengikuti directory session/workspace itu.
+const WORKSPACES_FILE = join(DATA, "workspaces.json")
+type WorkspaceEntry = { path: string; name: string }
+const DEFAULT_WORKSPACE: WorkspaceEntry = { path: WORKSPACE, name: "Default workspace" }
+
+function normalizeDir(p: string): string {
+  const abs = resolve(p)
+  return abs.length > 3 ? abs.replace(/[\\/]+$/, "") : abs
+}
+
+function workspaceKey(p: string): string {
+  return normalizeDir(p).replace(/\\/g, "/").toLowerCase()
+}
+
+function loadWorkspaces(): WorkspaceEntry[] {
+  try {
+    const raw = JSON.parse(readFileSync(WORKSPACES_FILE, "utf8"))
+    if (!Array.isArray(raw)) return []
+    return raw
+      .filter((w: any) => w && typeof w.path === "string" && w.path)
+      .map((w: any) => {
+        const path = normalizeDir(w.path)
+        return { path, name: typeof w.name === "string" && w.name ? w.name : basename(path) || path }
+      })
+  } catch {
+    return []
+  }
+}
+
+function saveWorkspaces(list: WorkspaceEntry[]) {
+  try {
+    writeFileSync(WORKSPACES_FILE, JSON.stringify(list, null, 2))
+  } catch {}
+}
+
+function registeredWorkspaces(): WorkspaceEntry[] {
+  const seen = new Set<string>([workspaceKey(DEFAULT_WORKSPACE.path)])
+  const out: WorkspaceEntry[] = [DEFAULT_WORKSPACE]
+  for (const w of loadWorkspaces()) {
+    const key = workspaceKey(w.path)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(w)
+  }
+  return out
+}
+
+function findWorkspace(dir: string): WorkspaceEntry | undefined {
+  const key = workspaceKey(dir)
+  return registeredWorkspaces().find((w) => workspaceKey(w.path) === key)
+}
+
+function validateWorkspacePath(p: unknown): { path: string } | { error: string } {
+  if (typeof p !== "string" || !p.trim()) return { error: "path folder wajib" }
+  const abs = normalizeDir(p.trim())
+  let st
+  try {
+    st = statSync(abs)
+  } catch {
+    return { error: "folder tidak ditemukan: " + abs }
+  }
+  if (!st.isDirectory()) return { error: "bukan folder: " + abs }
+  return { path: abs }
+}
+
+function registerWorkspace(abs: string): WorkspaceEntry {
+  const existing = findWorkspace(abs)
+  if (existing) return existing
+  const entry: WorkspaceEntry = { path: abs, name: basename(abs) || abs }
+  saveWorkspaces([...loadWorkspaces(), entry])
+  return entry
+}
+
+function workspaceView(w: WorkspaceEntry) {
+  return {
+    path: w.path,
+    name: w.name,
+    isDefault: workspaceKey(w.path) === workspaceKey(DEFAULT_WORKSPACE.path),
+    exists: existsSync(w.path),
+  }
+}
+
+// Directory aktif sebuah session (location.directory dari SDK), fallback default.
+async function sessionDirectory(sessionID: string): Promise<string> {
+  try {
+    const out: any = await (opencode as any).sessions.get({ sessionID })
+    const info = out?.data ?? out
+    const dir = info?.location?.directory
+    if (typeof dir === "string" && dir) return normalizeDir(dir)
+  } catch {}
+  return WORKSPACE
+}
+
+type ModelRef = { providerID: string; id: string; variant?: string }
+
+function cleanModel(m: any): ModelRef | undefined {
+  if (!m || typeof m.providerID !== "string" || typeof m.id !== "string" || !m.providerID || !m.id) return undefined
+  const ref: ModelRef = { providerID: m.providerID, id: m.id }
+  if (typeof m.variant === "string" && m.variant) ref.variant = m.variant
+  return ref
+}
+
+function cleanAgent(a: any): string | undefined {
+  return typeof a === "string" && /^[\w\-/]+$/.test(a) ? a : undefined
+}
+
+// Mode pengiriman pesan saat sesi sedang busy: "steer" disisipkan ke run berjalan
+// (dibaca di step berikutnya), "queue" menunggu run selesai.
+function cleanDelivery(d: any): "steer" | "queue" | undefined {
+  return d === "steer" || d === "queue" ? d : undefined
+}
+
+// Lampiran prompt (@mention file & upload) mengikuti bentuk SessionPromptInput SDK:
+// files[] berisi { uri, name?, source?, mention? }.
+// - Upload dari browser: uri data: dengan source "inline".
+// - File workspace (@mention): klien hanya boleh mengirim path relatif di dalam
+//   workspace; server yang mengubahnya jadi file:// URI (path absolut ditolak SDK).
+const MAX_PROMPT_FILES = 10
+const MAX_INLINE_URI_CHARS = 20 * 1024 * 1024 // data URI base64 ±15 MB biner
+const MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024
+
+function cleanMention(m: any): { start: number; end: number; text: string } | undefined {
+  if (!m || typeof m !== "object") return undefined
+  const { start, end, text } = m
+  if (!Number.isInteger(start) || !Number.isInteger(end) || typeof text !== "string" || !text) return undefined
+  if (start < 0 || end !== start + text.length) return undefined
+  return { start, end, text }
+}
+
+function cleanPromptFiles(raw: any, rootDir: string = WORKSPACE): { files: any[] } | { error: string } {
+  if (raw === undefined || raw === null) return { files: [] }
+  if (!Array.isArray(raw)) return { error: "files harus array" }
+  if (raw.length > MAX_PROMPT_FILES) return { error: `maksimal ${MAX_PROMPT_FILES} file per pesan` }
+  const files: any[] = []
+  for (const f of raw) {
+    if (!f || typeof f !== "object") return { error: "entri files tidak valid" }
+    const name = typeof f.name === "string" && f.name ? f.name.slice(0, 255) : undefined
+    let mention: ReturnType<typeof cleanMention>
+    if (f.mention !== undefined) {
+      mention = cleanMention(f.mention)
+      if (!mention) return { error: "mention tidak valid" }
+    }
+    const uri = typeof f.uri === "string" ? f.uri : ""
+    if (uri.startsWith("data:")) {
+      if (uri.length > MAX_INLINE_URI_CHARS) return { error: "file lampiran terlalu besar" }
+      files.push({ uri, ...(name ? { name } : {}), source: { type: "inline" }, ...(mention ? { mention } : {}) })
+      continue
+    }
+    const rel = typeof f.path === "string" && f.path ? f.path : uri
+    if (!rel || rel.includes("://")) return { error: "uri file harus data: (upload) atau path relatif workspace" }
+    const abs = resolve(rootDir, rel)
+    const inside = relative(rootDir, abs)
+    if (!inside || inside === ".." || inside.startsWith(".." + sep)) {
+      return { error: "file di luar workspace tidak boleh dilampirkan: " + rel }
+    }
+    let st
+    try {
+      st = statSync(abs)
+    } catch {
+      return { error: "file workspace tidak ditemukan: " + rel }
+    }
+    if (!st.isFile()) return { error: "bukan file: " + rel }
+    if (st.size > MAX_WORKSPACE_FILE_BYTES) return { error: "file workspace terlalu besar: " + rel }
+    const fileUri = pathToFileURL(abs).href
+    files.push({ uri: fileUri, name: name ?? basename(abs), source: { type: "uri", uri: fileUri }, ...(mention ? { mention } : {}) })
+  }
+  return { files }
+}
+
+function cleanPromptMentions(raw: any, key: "name" | "id", label: string): { items: any[] } | { error: string } {
+  if (raw === undefined || raw === null) return { items: [] }
+  if (!Array.isArray(raw)) return { error: `${label} harus array` }
+  if (raw.length > 10) return { error: `${label} maksimal 10` }
+  const items: any[] = []
+  for (const it of raw) {
+    if (!it || typeof it !== "object") return { error: `entri ${label} tidak valid` }
+    const value = it[key]
+    if (typeof value !== "string" || !/^[\w\-/]+$/.test(value)) return { error: `entri ${label} tidak valid` }
+    let mention: ReturnType<typeof cleanMention>
+    if (it.mention !== undefined) {
+      mention = cleanMention(it.mention)
+      if (!mention) return { error: "mention tidak valid" }
+    }
+    items.push({ [key]: value, ...(mention ? { mention } : {}) })
+  }
+  return { items }
+}
+
+// Daftar file workspace buat picker @mention di composer.
+function listWorkspaceFiles(rootDir: string, query: string): Array<{ path: string; name: string; size: number }> {
+  const out: Array<{ path: string; name: string; size: number }> = []
+  const q = query.toLowerCase()
+  const walk = (dir: string, relBase: string, depth: number) => {
+    if (depth > 8 || out.length >= 500) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (e.name === ".git" || e.name === "node_modules") continue
+      const rel = relBase ? `${relBase}/${e.name}` : e.name
+      if (e.isDirectory()) {
+        walk(join(dir, e.name), rel, depth + 1)
+      } else if (e.isFile() && (!q || rel.toLowerCase().includes(q))) {
+        let size = 0
+        try {
+          size = statSync(join(dir, e.name)).size
+        } catch {}
+        out.push({ path: rel, name: e.name, size })
+      }
+      if (out.length >= 500) return
+    }
+  }
+  walk(rootDir, "", 0)
+  return out.sort((a, b) => a.path.localeCompare(b.path))
+}
+
+function variantIds(raw: any): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((v) => (typeof v === "string" ? v : v?.id))
+      .filter((v): v is string => typeof v === "string" && !!v)
+  }
+  if (raw && typeof raw === "object") return Object.keys(raw)
+  return []
+}
+
+async function pickModel(): Promise<ModelRef> {
+  const override = process.env.DIKSTRA_MODEL
+  if (override) {
+    const slash = override.indexOf("/")
+    if (slash > 0) return { providerID: override.slice(0, slash), id: override.slice(slash + 1) }
+  }
+  try {
+    const docs = (await opencode.config.get()) as any[]
+    for (const doc of docs) {
+      const providers = doc?.info?.providers ?? {}
+      for (const [providerID, provider] of Object.entries<any>(providers)) {
+        const models = provider?.models ?? {}
+        const firstKey = Object.keys(models)[0]
+        if (firstKey) return { providerID, id: models[firstKey]?.modelID ?? firstKey }
+      }
+    }
+  } catch {}
+  return { providerID: "bailu", id: "bailu-2.8" }
+}
+
+const model = await pickModel()
+console.log(`model: ${model.providerID}/${model.id}`)
+
+async function listModels() {
+  const seen = new Set<string>()
+  const providers: Array<{ providerID: string; name: string; models: Array<{ id: string; name: string; variants: string[] }> }> = []
+  try {
+    const docs = (await opencode.config.get()) as any[]
+    for (const doc of docs) {
+      const configured = doc?.info?.providers ?? {}
+      for (const [providerID, provider] of Object.entries<any>(configured)) {
+        if (seen.has(providerID)) continue
+        const models = Object.entries<any>(provider?.models ?? {}).map(([key, m]) => ({
+          id: m?.modelID ?? key,
+          name: m?.name ?? key,
+          variants: variantIds(m?.variants),
+        }))
+        if (!models.length) continue
+        seen.add(providerID)
+        providers.push({ providerID, name: provider?.name ?? providerID, models })
+      }
+    }
+  } catch {}
+
+  // Variant (tingkat thinking) bersifat per-model di katalog OpenCode; perkaya dari model.list bila tersedia.
+  try {
+    const out: any = await (opencode as any).model.list({ location: { directory: WORKSPACE } })
+    const catalog: any[] = out?.data ?? out ?? []
+    const byRef = new Map<string, string[]>()
+    for (const m of catalog) {
+      const variants = variantIds(m?.variants)
+      if (!variants.length || !m?.providerID) continue
+      if (m.id) byRef.set(`${m.providerID}/${m.id}`, variants)
+      if (m.modelID && m.modelID !== m.id) byRef.set(`${m.providerID}/${m.modelID}`, variants)
+    }
+    for (const p of providers) {
+      for (const m of p.models) {
+        const found = byRef.get(`${p.providerID}/${m.id}`)
+        if (found) m.variants = [...found, ...m.variants.filter((v) => !found.includes(v))]
+      }
+    }
+    if (!providers.length && catalog.length) {
+      const grouped = new Map<string, { providerID: string; name: string; models: Array<{ id: string; name: string; variants: string[] }> }>()
+      for (const m of catalog) {
+        if (!m?.providerID || !m?.id) continue
+        let group = grouped.get(m.providerID)
+        if (!group) {
+          group = { providerID: m.providerID, name: m.providerID, models: [] }
+          grouped.set(m.providerID, group)
+        }
+        group.models.push({ id: m.id, name: m.name ?? m.id, variants: variantIds(m?.variants) })
+      }
+      providers.push(...grouped.values())
+    }
+  } catch {}
+
+  // Model tanpa daftar variant di katalog/config tetap punya tier thinking generik
+  // (Default/Low/Medium/High) yang diresolve provider package — sama seperti selector di TUI.
+  for (const p of providers) {
+    for (const m of p.models) {
+      if (!m.variants.length) m.variants = ["low", "medium", "high"]
+    }
+  }
+  return providers
+}
+
+// Limit context dari config user. Dipakai sebagai fallback karena
+// contextUsage SDK bisa mengembalikan limit 0 untuk model custom provider.
+async function configuredModelLimit(providerID: string, id: string): Promise<number> {
+  try {
+    const docs = (await opencode.config.get()) as any[]
+    for (const doc of docs) {
+      const providers = doc?.info?.providers ?? {}
+      const models = providers?.[providerID]?.models ?? {}
+      for (const [key, m] of Object.entries<any>(models)) {
+        if (key === id || m?.modelID === id) {
+          const limit = Number(m?.limit?.context)
+          if (Number.isFinite(limit) && limit > 0) return limit
+        }
+      }
+    }
+  } catch {}
+  return 0
+}
+
+async function listAgents() {
+  try {
+    const out: any = await (opencode as any).agent.list({ location: { directory: WORKSPACE } })
+    const list: any[] = out?.data ?? out ?? []
+    const agents = list
+      .filter((a) => a && typeof a.id === "string" && !a.hidden && (a.mode === "primary" || a.mode === "all" || !a.mode))
+      .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }))
+    if (agents.length) return agents
+  } catch {}
+  return [
+    { id: "build", name: "Build" },
+    { id: "plan", name: "Plan" },
+  ]
+}
+
+const ASK_SHELL = process.env.DIKSTRA_ASK_SHELL === "1"
+const defaultPermissions = ASK_SHELL
+  ? [{ action: "shell", resource: "*", effect: "ask" as const }]
+  : undefined
+
+const encoder = new TextEncoder()
+const clients = new Set<ReadableStreamDefaultController<Uint8Array>>()
+
+function send(controller: ReadableStreamDefaultController<Uint8Array>, payload: string) {
+  try {
+    controller.enqueue(encoder.encode(payload))
+    return true
+  } catch {
+    return false
+  }
+}
+
+function broadcast(event: unknown) {
+  const payload = `data: ${JSON.stringify(event)}\n\n`
+  for (const controller of clients) {
+    if (!send(controller, payload)) clients.delete(controller)
+  }
+}
+
+const pumpAbort = new AbortController()
+void (async () => {
+  try {
+    for await (const event of opencode.events.subscribe({ signal: pumpAbort.signal })) {
+      broadcast(event)
+    }
+  } catch (err) {
+    console.error("event pump stopped:", err)
+  }
+})()
+
+setInterval(() => {
+  for (const controller of clients) {
+    if (!send(controller, ": ping\n\n")) clients.delete(controller)
+  }
+}, 15000).unref?.()
+
+function json(data: unknown, status = 200) {
+  return Response.json(data, { status })
+}
+
+function fail(err: unknown, status = 500) {
+  const message = err instanceof Error ? err.message : String(err)
+  console.error(message)
+  return json({ error: message }, status)
+}
+
+const server = Bun.serve({
+  port: Number(process.env.PORT ?? 3000),
+  idleTimeout: 0,
+  async fetch(req) {
+    const url = new URL(req.url)
+
+    // Frontend build (app/web/dist) bila ada; UI vanilla lama tetap fallback
+    // sampai cutover milestone 6. Aset statis build disajikan dari dist/,
+    // request /api/* tidak pernah jatuh ke blok ini.
+    const distDir = join(import.meta.dir, "web", "dist")
+    if (url.pathname === "/") {
+      const distIndex = join(distDir, "index.html")
+      if (existsSync(distIndex)) {
+        return new Response(Bun.file(distIndex))
+      }
+      return new Response(Bun.file(join(import.meta.dir, "public", "index.html")))
+    }
+    if (!url.pathname.startsWith("/api/")) {
+      const relPath = url.pathname.replace(/^\/+/, "")
+      if (relPath) {
+        const filePath = join(distDir, relPath)
+        const inside = relative(distDir, filePath)
+        if (inside && inside !== ".." && !inside.startsWith(".." + sep) && existsSync(filePath) && statSync(filePath).isFile()) {
+          return new Response(Bun.file(filePath))
+        }
+      }
+    }
+
+    if (url.pathname === "/api/events") {
+      let controller: ReadableStreamDefaultController<Uint8Array>
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c
+          clients.add(c)
+          send(c, `data: ${JSON.stringify({ type: "server.connected" })}\n\n`)
+        },
+        cancel() {
+          clients.delete(controller)
+        },
+      })
+      return new Response(stream, {
+        headers: {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        },
+      })
+    }
+
+    if (url.pathname === "/api/session" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as {
+          model?: ModelRef
+          agent?: string
+          directory?: unknown
+          permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+        }
+        let directory = WORKSPACE
+        if (body.directory !== undefined && body.directory !== null && body.directory !== "") {
+          if (typeof body.directory !== "string") return json({ error: "directory workspace tidak valid" }, 422)
+          const ws = findWorkspace(body.directory)
+          if (!ws) return json({ error: "workspace belum terdaftar: " + body.directory }, 422)
+          directory = ws.path
+        }
+        const agent = cleanAgent(body.agent)
+        const modelRef = cleanModel(body.model) ?? model
+        const session = await opencode.sessions.create({
+          location: { directory },
+          agent,
+          model: modelRef,
+          permissions: body.permissions ?? defaultPermissions,
+        })
+        return json({ sessionID: session.id, model: modelRef, agent: agent ?? (session as any).agent ?? null, directory })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/sessions" && req.method === "GET") {
+      try {
+        const archived = url.searchParams.get("archived") === "1"
+        const seenIds = new Set<string>()
+        const all: any[] = []
+        for (const ws of registeredWorkspaces()) {
+          try {
+            const list = await opencode.sessions.list({ directory: ws.path, order: "desc", limit: 50, archived })
+            for (const s of list.data as any[]) {
+              if (seenIds.has(s.id)) continue
+              seenIds.add(s.id)
+              all.push({
+                id: s.id,
+                title: s.title ?? null,
+                created: s.time.created,
+                updated: s.time.updated,
+                agent: (s as any).agent ?? null,
+                model: (s as any).model ?? null,
+                revert: (s as any).revert ?? null,
+                directory: typeof s.location?.directory === "string" ? normalizeDir(s.location.directory) : ws.path,
+              })
+            }
+          } catch {}
+        }
+        all.sort((a, b) => b.updated - a.updated)
+        return json(all.slice(0, 100))
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/session/archive" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; archived: boolean }
+        if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        await opencode.sessions.update({ sessionID: body.sessionID, archived: body.archived !== false })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/session/delete" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string }
+        if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        await opencode.sessions.remove({ sessionID: body.sessionID })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/messages" && req.method === "GET") {
+      const sessionID = url.searchParams.get("sessionID")
+      if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+      try {
+        const list = await opencode.message.list({ sessionID, order: "asc" })
+        return json(list.data)
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/context" && req.method === "GET") {
+      try {
+        const sessionID = url.searchParams.get("sessionID")
+        if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+        const out: any = await (opencode as any).experimental.session.contextUsage({
+          sessionID,
+          topItems: 20,
+          includeText: false,
+        })
+        const usage: any = out?.data ?? out
+        const num = (v: any) => (typeof v === "number" && Number.isFinite(v) ? v : 0)
+        const sumTokens = (parts: any) =>
+          Array.isArray(parts) ? parts.reduce((acc: number, p: any) => acc + num(p?.tokens), 0) : 0
+        const partRows = (parts: any) =>
+          (Array.isArray(parts) ? parts : []).map((p: any) => ({
+            label: typeof p?.label === "string" ? p.label : "Bagian prompt",
+            source: typeof p?.source === "string" ? p.source : null,
+            tokens: num(p?.tokens),
+            chars: num(p?.chars),
+          }))
+        const modelRef = usage?.window?.model
+        const sdkLimit = num(usage?.window?.limit)
+        const limit =
+          sdkLimit ||
+          (modelRef?.providerID && modelRef?.id
+            ? await configuredModelLimit(modelRef.providerID, modelRef.id)
+            : 0)
+        return json({
+          sessionID: typeof usage?.sessionID === "string" ? usage.sessionID : sessionID,
+          source: typeof usage?.prompt?.source === "string" ? usage.prompt.source : null,
+          estimatedTotal: num(usage?.estimatedTotal),
+          window: {
+            measured: num(usage?.window?.measured),
+            limit,
+            limitSource: sdkLimit ? "sdk" : limit ? "config" : null,
+            compactionTrigger: num(usage?.window?.compactionTrigger),
+            reserve: num(usage?.window?.reserve),
+            lastOutput: num(usage?.window?.lastOutput),
+            lastReasoning: num(usage?.window?.lastReasoning),
+            model: usage?.window?.model ?? null,
+          },
+          systemTokens: sumTokens(usage?.prompt?.system),
+          toolTokens: sumTokens(usage?.prompt?.tools),
+          prompt: {
+            system: partRows(usage?.prompt?.system),
+            tools: partRows(usage?.prompt?.tools),
+          },
+          buckets: (Array.isArray(usage?.buckets) ? usage.buckets : [])
+            .map((b: any) => ({
+              id: typeof b?.id === "string" ? b.id : "unknown",
+              tokens: num(b?.tokens),
+              count: num(b?.count),
+              items: (Array.isArray(b?.items) ? b.items : []).slice(0, 10).map((it: any) => ({
+                id: typeof it?.id === "string" ? it.id : null,
+                label: typeof it?.label === "string" ? it.label : "Item konteks",
+                tokens: num(it?.tokens),
+                chars: num(it?.chars),
+              })),
+            }))
+            .filter((b: any) => b.tokens > 0)
+            .sort((a: any, b: any) => b.tokens - a.tokens),
+          cache: usage?.cache ?? null,
+          media: usage?.media ?? null,
+          compacted: !!usage?.compacted,
+          compactionCount: num(usage?.compactionCount),
+        })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/permissions" && req.method === "GET") {
+      const sessionID = url.searchParams.get("sessionID")
+      if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+      try {
+        const dir = await sessionDirectory(sessionID)
+        const list = await opencode.permission.request.list({ location: { directory: dir } })
+        return json(list.data.filter((p) => p.sessionID === sessionID))
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/models" && req.method === "GET") {
+      try {
+        return json(await listModels())
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/agents" && req.method === "GET") {
+      try {
+        return json(await listAgents())
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/agent" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; agent: string }
+        const agent = cleanAgent(body.agent)
+        if (!body.sessionID || !agent) return json({ error: "sessionID dan agent wajib" }, 422)
+        await opencode.sessions.switchAgent({ sessionID: body.sessionID, agent })
+        return json({ ok: true, agent })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/model" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; model: ModelRef }
+        const modelRef = cleanModel(body.model)
+        if (!body.sessionID || !modelRef) return json({ error: "sessionID dan model wajib" }, 422)
+        await opencode.sessions.switchModel({ sessionID: body.sessionID, model: modelRef })
+        return json({ ok: true, model: modelRef })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/workspaces" && req.method === "GET") {
+      return json(registeredWorkspaces().map(workspaceView))
+    }
+
+    if (url.pathname === "/api/workspaces" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as { path?: unknown }
+        const checked = validateWorkspacePath(body.path)
+        if ("error" in checked) return json({ error: checked.error }, 422)
+        return json(workspaceView(registerWorkspace(checked.path)))
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/workspaces/pick" && req.method === "POST") {
+      try {
+        if (process.platform !== "win32") {
+          return json({ error: "dialog folder hanya tersedia di Windows — ketik path manual" }, 501)
+        }
+        const script =
+          "Add-Type -AssemblyName System.Windows.Forms; " +
+          "$d = New-Object System.Windows.Forms.FolderBrowserDialog; " +
+          "$d.Description = 'Pilih folder workspace untuk Dikstra'; " +
+          "$d.ShowNewFolderButton = $true; " +
+          "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($d.SelectedPath) }"
+        const proc = Bun.spawn(["powershell", "-NoProfile", "-STA", "-Command", script], {
+          stdout: "pipe",
+          stderr: "ignore",
+        })
+        const text = await new Response(proc.stdout).text()
+        await proc.exited
+        const picked = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop()
+        if (!picked) return json({ workspace: null, cancelled: true })
+        const checked = validateWorkspacePath(picked)
+        if ("error" in checked) return json({ error: checked.error }, 422)
+        return json({ workspace: workspaceView(registerWorkspace(checked.path)), cancelled: false })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/files" && req.method === "GET") {
+      try {
+        const q = url.searchParams.get("q") ?? ""
+        const sessionID = url.searchParams.get("sessionID")
+        const dir = url.searchParams.get("dir")
+        let rootDir = WORKSPACE
+        if (sessionID) {
+          rootDir = await sessionDirectory(sessionID)
+        } else if (dir) {
+          const ws = findWorkspace(dir)
+          if (!ws) return json({ error: "workspace belum terdaftar: " + dir }, 422)
+          rootDir = ws.path
+        }
+        return json(listWorkspaceFiles(rootDir, q))
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/prompt" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as {
+          sessionID: string
+          text: string
+          delivery?: unknown
+          files?: unknown
+          agents?: unknown
+          skills?: unknown
+        }
+        if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        const text = typeof body.text === "string" ? body.text : ""
+        const rootDir =
+          Array.isArray(body.files) && body.files.length ? await sessionDirectory(body.sessionID) : WORKSPACE
+        const cleanedFiles = cleanPromptFiles(body.files, rootDir)
+        if ("error" in cleanedFiles) return json({ error: cleanedFiles.error }, 422)
+        const cleanedAgents = cleanPromptMentions(body.agents, "name", "agents")
+        if ("error" in cleanedAgents) return json({ error: cleanedAgents.error }, 422)
+        const cleanedSkills = cleanPromptMentions(body.skills, "id", "skills")
+        if ("error" in cleanedSkills) return json({ error: cleanedSkills.error }, 422)
+        if (!text.trim() && !cleanedFiles.files.length) return json({ error: "sessionID dan text wajib" }, 422)
+        const delivery = cleanDelivery(body.delivery)
+        if (body.delivery !== undefined && body.delivery !== null && !delivery) {
+          return json({ error: "delivery harus steer atau queue" }, 422)
+        }
+        const input: any = { sessionID: body.sessionID, text }
+        if (cleanedFiles.files.length) input.files = cleanedFiles.files
+        if (cleanedAgents.items.length) input.agents = cleanedAgents.items
+        if (cleanedSkills.items.length) input.skills = cleanedSkills.items
+        if (delivery) input.delivery = delivery
+        const prompted: any = await opencode.sessions.prompt(input)
+        const p: any = prompted?.data ?? prompted
+        return json({
+          ok: true,
+          messageID: p?.id ?? null,
+          inboxID: p?.id ?? null,
+          delivery: p?.delivery ?? delivery ?? null,
+        })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/inbox" && req.method === "GET") {
+      try {
+        const sessionID = url.searchParams.get("sessionID")
+        if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+        const out: any = await opencode.sessions.inbox.list({ sessionID })
+        return json(Array.isArray(out) ? out : out?.data ?? out)
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/inbox/cancel" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; inboxID: string }
+        if (!body.sessionID || !body.inboxID) return json({ error: "sessionID dan inboxID wajib" }, 422)
+        await opencode.sessions.inbox.cancel({ sessionID: body.sessionID, inboxID: body.inboxID })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/inbox/delivery" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; inboxID: string; delivery?: unknown }
+        const delivery = cleanDelivery(body.delivery)
+        if (!body.sessionID || !body.inboxID || !delivery) {
+          return json({ error: "sessionID, inboxID, dan delivery (steer|queue) wajib" }, 422)
+        }
+        await opencode.sessions.inbox.update({ sessionID: body.sessionID, inboxID: body.inboxID, delivery })
+        return json({ ok: true, delivery })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/diff" && req.method === "GET") {
+      try {
+        const sessionID = url.searchParams.get("sessionID")
+        if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+        const s: any = (opencode as any).sessions ?? (opencode as any).session
+        const input: any = { sessionID }
+        const from = url.searchParams.get("from")
+        const to = url.searchParams.get("to")
+        if (from) input.from = from
+        if (to) input.to = to
+        const contextRaw = url.searchParams.get("context")
+        if (contextRaw !== null && contextRaw !== "") {
+          const context = Number(contextRaw)
+          if (Number.isFinite(context)) input.context = Math.max(0, Math.min(20, Math.floor(context)))
+        }
+        const out: any = await s.diff(input)
+        return json(Array.isArray(out) ? out : out?.data ?? out)
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/revert/stage" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string; messageID: string; files?: boolean }
+        if (!body.sessionID || !body.messageID) return json({ error: "sessionID dan messageID wajib" }, 422)
+        const s: any = (opencode as any).sessions ?? (opencode as any).session
+        const out: any = await s.revert.stage({
+          sessionID: body.sessionID,
+          messageID: body.messageID,
+          files: body.files !== false,
+        })
+        return json(out?.data ?? out)
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/revert/clear" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string }
+        if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        const s: any = (opencode as any).sessions ?? (opencode as any).session
+        await s.revert.clear({ sessionID: body.sessionID })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/revert/commit" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string }
+        if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        const s: any = (opencode as any).sessions ?? (opencode as any).session
+        await s.revert.commit({ sessionID: body.sessionID })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/permission" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as {
+          sessionID: string
+          requestID: string
+          decision: "once" | "always" | "reject"
+        }
+        await opencode.permission.reply({
+          sessionID: body.sessionID,
+          requestID: body.requestID,
+          decision: body.decision,
+        })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/abort" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { sessionID: string }
+        const result = await opencode.sessions.interrupt({ sessionID: body.sessionID })
+        return json(result)
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    return new Response("not found", { status: 404 })
+  },
+})
+
+console.log(`Dikstra chat spike: http://localhost:${server.port}`)
