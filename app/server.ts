@@ -435,16 +435,19 @@ const server = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url)
 
-    // Frontend build (app/web/dist) bila ada; UI vanilla lama tetap fallback
-    // sampai cutover milestone 6. Aset statis build disajikan dari dist/,
+    // Frontend hasil build (app/web/dist) — satu-satunya frontend sejak
+    // cutover milestone 6. Aset statis build disajikan dari dist/,
     // request /api/* tidak pernah jatuh ke blok ini.
     const distDir = join(import.meta.dir, "web", "dist")
     if (url.pathname === "/") {
       const distIndex = join(distDir, "index.html")
-      if (existsSync(distIndex)) {
-        return new Response(Bun.file(distIndex))
+      if (!existsSync(distIndex)) {
+        return new Response(
+          "Frontend belum dibangun. Jalankan `bun run build` di folder app/web/ lalu muat ulang halaman ini.",
+          { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } },
+        )
       }
-      return new Response(Bun.file(join(import.meta.dir, "public", "index.html")))
+      return new Response(Bun.file(distIndex))
     }
     if (!url.pathname.startsWith("/api/")) {
       const relPath = url.pathname.replace(/^\/+/, "")

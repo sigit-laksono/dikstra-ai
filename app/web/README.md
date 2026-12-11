@@ -1,6 +1,6 @@
 # Dikstra Web — Frontend React + Astryx
 
-Folder ini frontend baru (Vite + React 19 + TypeScript + Astryx `theme-neutral` bawaan, tanpa custom theme/token override). Rencana migrasinya: `docs/` di root workspace (milestone 1–6). UI lama di `app/public/index.html` tetap jadi fallback sampai cutover milestone 6.
+Folder ini satu-satunya frontend Dikstra (Vite + React 19 + TypeScript + Astryx `theme-neutral` bawaan, tanpa custom theme/token override). Riwayat migrasinya: `docs/` di root workspace (milestone 1–6; cutover selesai di milestone 6 — UI vanilla lama sudah dihapus dari working tree, versi terakhirnya hanya ada di penanda rollback Git pra-cutover).
 
 Versi Astryx di-pin exact di `package.json` (core, theme-neutral, CLI: `0.7.23`; `@stylexjs/stylex`: `0.19.2`) dan terkunci di `package-lock.json`. Jangan longgarkan jadi `^`/`~` — Astryx masih Beta, upgrade dilakukan sadar per versi (lihat `docs/06-hardening-dan-cutover/`). Folder ini diinstall/dikunci pakai npm (bukan Bun) — lihat catatan di bawah; backend di `app/` tetap Bun seperti semula.
 
@@ -37,7 +37,7 @@ Lalu dari `app/`:
 bun run start    # bun run server.ts, port 3000
 ```
 
-`server.ts` menyajikan `app/web/dist/` (index + aset) bila build ada. Bila `dist/` belum ada, ia jatuh ke UI lama `app/public/index.html` — perilaku backend dan semua route `/api/*` tidak berubah.
+`server.ts` menyajikan `app/web/dist/` (index + aset) sebagai satu-satunya frontend. Bila `dist/` belum ada, root membalas 404 berisi arahan menjalankan build — tidak ada lagi UI fallback. Perilaku backend dan semua route `/api/*` tidak berubah.
 
 ## CLI Astryx
 
