@@ -403,7 +403,11 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
   const errorSeqRef = useRef(0);
   const optimisticSeqRef = useRef(0);
   const callbacksRef = useRef(callbacks);
-  callbacksRef.current = callbacks;
+  // Ref "terbaru" diperbarui lewat effect, bukan saat render (pola yang
+  // sama untuk ref callback lain di hook ini).
+  useEffect(() => {
+    callbacksRef.current = callbacks;
+  });
   const inboxRef = useRef<QueuedItem[]>([]);
   const stagedRef = useRef<StagedRevert | null>(null);
   // Teks prompt pesan target revert (diisi hanya saat stage dari UI ini), untuk
@@ -476,7 +480,9 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     }
   }, [applyInbox]);
   const refreshInboxRef = useRef(refreshInbox);
-  refreshInboxRef.current = refreshInbox;
+  useEffect(() => {
+    refreshInboxRef.current = refreshInbox;
+  });
 
   const setBusy = useCallback((value: boolean) => {
     const wasBusy = busyRef.current;
@@ -674,7 +680,9 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     [applyInbox, refreshBusyState, replaceEntries],
   );
   const reloadHistoryRef = useRef(reloadHistory);
-  reloadHistoryRef.current = reloadHistory;
+  useEffect(() => {
+    reloadHistoryRef.current = reloadHistory;
+  });
 
   /* ---------- penerapan satu event SDK ke state per blok ---------- */
 
@@ -1022,7 +1030,9 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     },
     [patch, upsert],
   );
-  applyEntryEventRef.current = applyEntryEvent;
+  useEffect(() => {
+    applyEntryEventRef.current = applyEntryEvent;
+  });
 
   /* ---------- routing event SSE (sekali per app) ---------- */
 
@@ -1765,9 +1775,11 @@ export function ThreadView({
 }) {
   const listElementRef = useRef<HTMLDivElement | null>(null);
   const scrollIfLockedRef = useRef(streamScroll.scrollIfLocked);
-  scrollIfLockedRef.current = streamScroll.scrollIfLocked;
   const scrollToBottomRef = useRef(streamScroll.scrollToBottom);
-  scrollToBottomRef.current = streamScroll.scrollToBottom;
+  useEffect(() => {
+    scrollIfLockedRef.current = streamScroll.scrollIfLocked;
+    scrollToBottomRef.current = streamScroll.scrollToBottom;
+  });
 
   // Ikuti pertumbuhan konten saat stream berjalan (lock dari hook resmi).
   useEffect(() => {

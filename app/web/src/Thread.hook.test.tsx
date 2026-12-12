@@ -9,8 +9,10 @@ class FakeEventSource {
   onerror: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  constructor(public url: string) {
+  url: string;
+
+  constructor(url: string) {
+    this.url = url;
     FakeEventSource.instances.push(this);
   }
 
