@@ -354,15 +354,33 @@ export default function App({
   const [wsNote, setWsNote] = useState<string | null>(null);
   const [wsBusy, setWsBusy] = useState<"add" | "pick" | null>(null);
 
-  const reloadSessions = useCallback(async () => {
-    const [active, archived] = await Promise.all([
-      fetchSessions(false),
-      fetchSessions(true),
-    ]);
-    setSessions(active);
-    setArchivedSessions(archived);
-    if (archived.length === 0) setShowArchived(false);
-    return { active, archived };
+  const reloadSessionsInFlightRef = useRef<Promise<{
+    active: SessionSummary[];
+    archived: SessionSummary[];
+  }> | null>(null);
+  const reloadSessions = useCallback(() => {
+    // In-flight dedupe (milestone 12 task 3): pemicu bersamaan — klik Chat
+    // baru, event daftar sesi, sesi baru dibuat — berbagi satu gelombang
+    // aktif+arsip yang sedang berjalan, bukan menembak gelombang kedua.
+    if (reloadSessionsInFlightRef.current) return reloadSessionsInFlightRef.current;
+    const promise = (async () => {
+      const [active, archived] = await Promise.all([
+        fetchSessions(false),
+        fetchSessions(true),
+      ]);
+      setSessions(active);
+      setArchivedSessions(archived);
+      if (archived.length === 0) setShowArchived(false);
+      return { active, archived };
+    })();
+    reloadSessionsInFlightRef.current = promise;
+    const clear = () => {
+      if (reloadSessionsInFlightRef.current === promise) {
+        reloadSessionsInFlightRef.current = null;
+      }
+    };
+    promise.then(clear, clear);
+    return promise;
   }, []);
 
   // Muat awal: workspace + sesi, lalu pulihkan sesi terakhir dari
@@ -602,6 +620,10 @@ export default function App({
     userIDs: thread.userMessageIDs,
   };
   const diffSeqRef = useRef(0);
+  const diffInFlightRef = useRef<{ sid: string } | null>(null);
+  const diffTrailingRef = useRef(false);
+  const lastDiffTriggerRef = useRef<string | null>(null);
+  const wasSettledForDiffRef = useRef(false);
 
   const refreshDiff = useCallback(async () => {
     const sid = activeSessionIdRef.current;
@@ -610,45 +632,67 @@ export default function App({
       setDiffError(null);
       return;
     }
-    const seq = ++diffSeqRef.current;
+    // Single-flight + trailing seperti reloadHistory milestone 9 (milestone 12
+    // task 3): panggilan selama satu fetch berjalan hanya menandai "sekali
+    // lagi sesudahnya" untuk sesi yang sedang aktif, bukan fetch paralel.
+    if (diffInFlightRef.current) {
+      diffTrailingRef.current = true;
+      return;
+    }
+    diffInFlightRef.current = { sid };
+    let currentSid = sid;
     setDiffLoading(true);
     try {
-      // Diff plain hanya mencakup turn terakhir; pakai range pesan pertama →
-      // terakhir buat total satu sesi. Selama revert staged, batasi sampai
-      // pesan user sebelum titik rollback.
-      const { staged, userIDs } = diffContextRef.current;
-      const from = userIDs[0];
-      let files: DiffFile[] = [];
-      if (staged) {
-        const idx = userIDs.indexOf(staged.messageID);
-        if (idx === 0) {
-          if (seq === diffSeqRef.current) setDiffFiles([]);
-          return;
+      for (;;) {
+        diffTrailingRef.current = false;
+        const seq = ++diffSeqRef.current;
+        // Diff plain hanya mencakup turn terakhir; pakai range pesan pertama →
+        // terakhir buat total satu sesi. Selama revert staged, batasi sampai
+        // pesan user sebelum titik rollback.
+        const { staged, userIDs } = diffContextRef.current;
+        const from = userIDs[0];
+        let files: DiffFile[] = [];
+        let empty = false;
+        if (staged) {
+          const idx = userIDs.indexOf(staged.messageID);
+          if (idx === 0) {
+            empty = true;
+          } else {
+            const to = idx > 0 ? userIDs[idx - 1] : userIDs[userIDs.length - 1];
+            if (!to) {
+              empty = true;
+            } else {
+              const data = await fetchDiff(currentSid, { from, to });
+              files = Array.isArray(data) ? data : [];
+            }
+          }
+        } else {
+          // Tanpa `to`, SDK hanya mengembalikan satu turn — total sesi perlu
+          // rentang pesan user pertama → terakhir.
+          const data = await fetchDiff(currentSid, {
+            from,
+            to: userIDs[userIDs.length - 1],
+          });
+          files = Array.isArray(data) ? data : [];
         }
-        const to = idx > 0 ? userIDs[idx - 1] : userIDs[userIDs.length - 1];
-        if (!to) {
-          if (seq === diffSeqRef.current) setDiffFiles([]);
-          return;
+        if (seq === diffSeqRef.current && currentSid === activeSessionIdRef.current) {
+          setDiffFiles(empty ? [] : files);
+          setDiffError(null);
         }
-        const data = await fetchDiff(sid, { from, to });
-        files = Array.isArray(data) ? data : [];
-      } else {
-        // Tanpa `to`, SDK hanya mengembalikan satu turn — total sesi perlu
-        // rentang pesan user pertama → terakhir.
-        const data = await fetchDiff(sid, {
-          from,
-          to: userIDs[userIDs.length - 1],
-        });
-        files = Array.isArray(data) ? data : [];
+        const trailingSid = activeSessionIdRef.current;
+        if (diffTrailingRef.current && trailingSid) {
+          currentSid = trailingSid;
+          continue;
+        }
+        break;
       }
-      if (seq !== diffSeqRef.current || sid !== activeSessionIdRef.current) return;
-      setDiffFiles(files);
-      setDiffError(null);
     } catch (err) {
-      if (seq !== diffSeqRef.current || sid !== activeSessionIdRef.current) return;
-      setDiffError(errorMessage(err));
+      if (currentSid === activeSessionIdRef.current) {
+        setDiffError(errorMessage(err));
+      }
     } finally {
-      if (seq === diffSeqRef.current) setDiffLoading(false);
+      diffInFlightRef.current = null;
+      setDiffLoading(false);
     }
   }, []);
 
@@ -659,41 +703,47 @@ export default function App({
     setDiffFiles([]);
     setDiffError(null);
     diffSeqRef.current++;
+    // Pemicu diff sesi baru menunggu transisi settle-nya sendiri (effect di
+    // bawah); wasSettled sengaja tidak direset di sini supaya render pertama
+    // sesi baru — saat riwayat lama masih tampil sekilas — tidak menembak
+    // fetch dengan rentang pesan sesi sebelumnya.
+    lastDiffTriggerRef.current = null;
   }, [activeSessionId]);
 
-  // Diff dimuat ulang setelah riwayat selesai dimuat & setelah run selesai —
-  // melewatkan saat busy, persis refreshDiff lama.
+  // Satu sumber kebenaran pemicu diff (milestone 12 task 3) — dulu tiga
+  // effect terpisah (transisi selesai muat/run, perubahan staged/sesi, daftar
+  // pesan user tersedia) yang bisa menembak 2–3 fetch untuk satu momen yang
+  // sama. Kini fetch hanya saat keadaan settle tercapai (sesi aktif, tidak
+  // busy, riwayat selesai, daftar pesan user tersedia — rentang from/to
+  // bergantung padanya): pada transisi masuk settle (riwayat selesai dimuat
+  // atau run selesai — momen segar yang sama seperti sebelumnya), atau saat
+  // isi keadaan settle berubah dalam sesi yang sama (pesan user baru / staged
+  // berubah). Pergantian sesi menekan pemicu sampai transisi settle sesi
+  // baru sesudah muatnya, supaya tidak ada fetch rentang sesi lama.
   const stagedMessageID = thread.stagedRevert?.messageID ?? null;
-  const prevLoadingForDiffRef = useRef(false);
-  const prevBusyForDiffRef = useRef(false);
-  useEffect(() => {
-    const wasLoading = prevLoadingForDiffRef.current;
-    prevLoadingForDiffRef.current = thread.isLoadingHistory;
-    const wasBusy = prevBusyForDiffRef.current;
-    prevBusyForDiffRef.current = composerBusy;
-    if (!activeSessionId || composerBusy) return;
-    const historyDone = wasLoading && !thread.isLoadingHistory;
-    const runDone = wasBusy && !composerBusy;
-    if (historyDone || runDone) void refreshDiff();
-  }, [activeSessionId, composerBusy, thread.isLoadingHistory, refreshDiff]);
-
-  useEffect(() => {
-    if (!activeSessionId || composerBusy) return;
-    void refreshDiff();
-  }, [activeSessionId, stagedMessageID, composerBusy, refreshDiff]);
-
-  // Daftar pesan user baru tersedia (entries ter-flush setelah riwayat dimuat):
-  // rentang from/to diff bergantung padanya.
   const userIDsKey = thread.userMessageIDs.join(",");
   useEffect(() => {
-    if (!activeSessionId || composerBusy || thread.isLoadingHistory) return;
-    if (!userIDsKey) return;
+    const settled =
+      !!activeSessionId &&
+      !composerBusy &&
+      !thread.isLoadingHistory &&
+      userIDsKey.length > 0;
+    const becameSettled = settled && !wasSettledForDiffRef.current;
+    wasSettledForDiffRef.current = settled;
+    if (!settled || !activeSessionId) return;
+    const key = `${activeSessionId}|${userIDsKey}|${stagedMessageID ?? ""}`;
+    const sameSessionAsLastTrigger =
+      lastDiffTriggerRef.current?.startsWith(`${activeSessionId}|`) ?? false;
+    if (!becameSettled && lastDiffTriggerRef.current === key) return;
+    if (!becameSettled && !sameSessionAsLastTrigger) return;
+    lastDiffTriggerRef.current = key;
     void refreshDiff();
   }, [
     activeSessionId,
     composerBusy,
     thread.isLoadingHistory,
     userIDsKey,
+    stagedMessageID,
     refreshDiff,
   ]);
 

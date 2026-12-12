@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
@@ -40,14 +40,25 @@ vi.mock("./Composer.tsx", async () => {
 });
 
 class FakeEventSource {
+  static instances: FakeEventSource[] = [];
   onopen: ((ev: Event) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
   url: string;
   constructor(url: string) {
     this.url = url;
+    FakeEventSource.instances.push(this);
   }
   close() {}
+  emit(ev: unknown) {
+    this.onmessage?.({ data: JSON.stringify(ev) } as MessageEvent);
+  }
+}
+
+function latestEs(): FakeEventSource {
+  const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+  if (!es) throw new Error("EventSource belum dibuat App");
+  return es;
 }
 
 function jsonResponse(body: unknown): Response {
@@ -59,6 +70,8 @@ let archivedPayload: SessionSummary[] = [];
 let messagesPayload: unknown[] = [];
 let workspacesPayload: Workspace[] = [];
 let removeWsCalls: string[] = [];
+let diffCalls: string[] = [];
+let sessionsCalls: string[] = [];
 
 beforeEach(() => {
   counters.mounts = 0;
@@ -68,6 +81,9 @@ beforeEach(() => {
   messagesPayload = [];
   workspacesPayload = [{ path: "/ws", name: "WS", isDefault: true, exists: true }];
   removeWsCalls = [];
+  diffCalls = [];
+  sessionsCalls = [];
+  FakeEventSource.instances = [];
   localStorage.clear();
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
@@ -128,13 +144,17 @@ beforeEach(() => {
       return jsonResponse(workspacesPayload);
     }
     if (url.startsWith("/api/sessions")) {
+      sessionsCalls.push(url);
       return jsonResponse(url.includes("archived=1") ? archivedPayload : sessionsPayload);
     }
     if (url.startsWith("/api/messages")) return jsonResponse(messagesPayload);
     if (url.startsWith("/api/permissions")) return jsonResponse([]);
     if (url.startsWith("/api/inbox")) return jsonResponse([]);
     if (url.startsWith("/api/session/active")) return jsonResponse({ active: false });
-    if (url.startsWith("/api/diff")) return jsonResponse([]);
+    if (url.startsWith("/api/diff")) {
+      diffCalls.push(url);
+      return jsonResponse([]);
+    }
     return jsonResponse({});
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -274,5 +294,87 @@ describe("hapus workspace (milestone 12 task 2)", () => {
     await waitFor(() => expect(screen.queryAllByText("WS Lain")).toHaveLength(0));
     expect(workspacesPayload.some((w) => w.path === "/other")).toBe(false);
     expect(await screen.findByText(/dihapus dari daftar/)).toBeTruthy();
+  });
+});
+
+describe("request daftar/diff tidak ganda (milestone 12 task 3)", () => {
+  const ses1: SessionSummary = {
+    id: "ses_1",
+    title: "Sesi hitung",
+    created: 1,
+    updated: 2,
+    agent: null,
+    model: null,
+    revert: null,
+    directory: "/ws",
+  };
+  const historyPayload = [
+    { id: "mu1", type: "user", text: "halo hitung", time: { created: 100 } },
+    {
+      id: "ma1",
+      type: "assistant",
+      content: [{ type: "text", text: "jawaban hitung" }],
+    },
+  ];
+
+  async function settle(ms = 350) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, ms));
+    });
+  }
+
+  it("buka sesi menembak tepat satu /api/diff", async () => {
+    sessionsPayload = [ses1];
+    messagesPayload = historyPayload;
+    localStorage.setItem("dikstra.session", "ses_1");
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]} mode="light">
+        <App themeMode="light" onToggleThemeMode={() => {}} />
+      </Theme>,
+    );
+
+    expect(await screen.findByText("halo hitung")).toBeTruthy();
+    await settle();
+    console.log("DIFF_CALLS_ON_OPEN=" + diffCalls.length);
+    expect(diffCalls).toHaveLength(1);
+
+    // Run selesai (busy -> idle) dengan signature sesi/pesan/staged yang sama
+    // tetap harus menyegarkan diff tepat satu kali — transisi settle adalah
+    // pemicunya, bukan hanya perubahan isi.
+    act(() => {
+      latestEs().emit({ type: "session.execution.started", data: { sessionID: "ses_1" } });
+    });
+    act(() => {
+      latestEs().emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+    });
+    await waitFor(() => expect(diffCalls.length).toBe(2));
+    await settle();
+    expect(diffCalls).toHaveLength(2);
+  });
+
+  it("dua pemicu reload pada tick yang sama menjadi satu gelombang /api/sessions", async () => {
+    sessionsPayload = [ses1];
+    messagesPayload = historyPayload;
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]} mode="light">
+        <App themeMode="light" onToggleThemeMode={() => {}} />
+      </Theme>,
+    );
+
+    await screen.findByLabelText("draft stub");
+    await settle(150);
+    sessionsCalls = [];
+
+    // Pemicu 1: klik Chat baru. Pemicu 2: event daftar sesi — keduanya sinkron
+    // sebelum fetch pertama resolves, jadi harus berbagi satu gelombang.
+    fireEvent.click(screen.getByRole("button", { name: "Chat baru" }));
+    latestEs().emit({ type: "session.created", data: { sessionID: "ses_2" } });
+    await settle();
+
+    console.log("SESSIONS_CALLS_ONE_WAVE=" + sessionsCalls.length + " urls=" + sessionsCalls.join(" | "));
+    // Satu gelombang = aktif + arsip, bukan dua gelombang.
+    expect(sessionsCalls).toHaveLength(2);
   });
 });
