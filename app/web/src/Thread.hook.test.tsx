@@ -30,16 +30,32 @@ function jsonResponse(body: unknown): Response {
 }
 
 const activeRequests: Array<{ sessionID: string; resolve: (r: Response) => void }> = [];
+const messagesRequests: Array<{ sessionID: string; resolve: (r: Response) => void }> = [];
+let messagesDeferred = false;
+let messagesPayload: unknown[] = [];
+let inboxPayload: unknown[] = [];
 
 beforeEach(() => {
   FakeEventSource.instances = [];
   activeRequests.length = 0;
+  messagesRequests.length = 0;
+  messagesDeferred = false;
+  messagesPayload = [];
+  inboxPayload = [];
   vi.stubGlobal("EventSource", FakeEventSource);
   const fetchMock = vi.fn(async (...args: unknown[]) => {
     const url = String(args[0]);
-    if (url.startsWith("/api/messages")) return jsonResponse([]);
+    if (url.startsWith("/api/messages")) {
+      if (messagesDeferred) {
+        const sessionID = new URLSearchParams(url.split("?")[1] ?? "").get("sessionID") ?? "";
+        return new Promise<Response>((resolve) => {
+          messagesRequests.push({ sessionID, resolve });
+        });
+      }
+      return jsonResponse(messagesPayload);
+    }
     if (url.startsWith("/api/permissions")) return jsonResponse([]);
-    if (url.startsWith("/api/inbox")) return jsonResponse([]);
+    if (url.startsWith("/api/inbox")) return jsonResponse(inboxPayload);
     if (url.startsWith("/api/session/active")) {
       const sessionID = new URLSearchParams(url.split("?")[1] ?? "").get("sessionID") ?? "";
       return new Promise<Response>((resolve) => {
@@ -174,5 +190,192 @@ describe("busy restore dari server (milestone 9 task 2)", () => {
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(result.current.isBusy).toBe(true);
+  });
+});
+
+describe("reloadHistory snapshot (milestone 9 task 3)", () => {
+  const historyPayload = [
+    { id: "mu1", type: "user", text: "halo server", time: { created: 100 } },
+    {
+      id: "ma1",
+      type: "assistant",
+      content: [{ type: "text", text: "jawaban server" }],
+    },
+  ];
+
+  function emitDelta(es: FakeEventSource, sid: string, delta: string) {
+    act(() => {
+      es.emit({
+        type: "session.text.delta",
+        data: { sessionID: sid, assistantMessageID: "ma1", ordinal: 0, delta },
+      });
+    });
+  }
+
+  async function resolveMessages(index: number, payload: unknown[]) {
+    await act(async () => {
+      messagesRequests[index]?.resolve(jsonResponse(payload));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+  }
+
+  it("(a) event banjir selama fetch: percobaan habis tetap menerapkan snapshot terakhir", async () => {
+    messagesDeferred = true;
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_flood" });
+
+    // Setiap percobaan dibuat kotor oleh satu delta yang ditahan selama fetch.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await waitFor(() => expect(messagesRequests.length).toBe(attempt + 1));
+      emitDelta(latestEs(), "ses_flood", " LIVE");
+      await resolveMessages(attempt, historyPayload);
+    }
+
+    await waitFor(() =>
+      expect(
+        result.current.entries.some((e) => e.kind === "text" && e.text === "jawaban server"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    // Tepat 4 percobaan fetch, snapshot diterapkan sekali, tanpa kunci dobel.
+    expect(messagesRequests).toHaveLength(4);
+    const keys = result.current.entries.map((e) => e.key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.filter((k) => k === "msg:mu1")).toHaveLength(1);
+    expect(keys.filter((k) => k === "ma1:0")).toHaveLength(1);
+  });
+
+  it("(b) membuka sesi yang sedang streaming: bubble user + teks live benar tanpa dobel", async () => {
+    messagesDeferred = true;
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_stream" });
+
+    await waitFor(() => expect(messagesRequests.length).toBe(1));
+    emitDelta(latestEs(), "ses_stream", " LIVE");
+    await resolveMessages(0, historyPayload);
+
+    // Percobaan pertama kotor -> percobaan kedua bersih, baru diterapkan.
+    await waitFor(() => expect(messagesRequests.length).toBe(2));
+    await resolveMessages(1, historyPayload);
+
+    await waitFor(() =>
+      expect(
+        result.current.entries.some((e) => e.kind === "text" && e.text === "jawaban server"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    const keys = result.current.entries.map((e) => e.key);
+    expect(keys.filter((k) => k === "msg:mu1")).toHaveLength(1);
+    expect(keys.filter((k) => k === "ma1:0")).toHaveLength(1);
+  });
+
+  it("(c) reconnect SSE di tengah run memuat ulang riwayat sampai menyusul", async () => {
+    messagesPayload = [
+      { id: "mu1", type: "user", text: "halo", time: { created: 100 } },
+      { id: "ma1", type: "assistant", content: [{ type: "text", text: "teks lama" }] },
+    ];
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() =>
+      expect(result.current.entries.some((e) => e.kind === "text" && e.text === "teks lama")).toBe(true),
+    );
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+
+    messagesDeferred = true;
+    const es = latestEs();
+    act(() => {
+      es.onerror?.(new Event("error"));
+    });
+    expect(result.current.isConnected).toBe(false);
+    act(() => {
+      es.onopen?.(new Event("open"));
+    });
+    await waitFor(() => expect(messagesRequests.length).toBeGreaterThanOrEqual(1));
+
+    await resolveMessages(0, [
+      { id: "mu1", type: "user", text: "halo", time: { created: 100 } },
+      { id: "ma1", type: "assistant", content: [{ type: "text", text: "teks lama" }] },
+      { id: "ma2", type: "assistant", content: [{ type: "text", text: "menyusul setelah reconnect" }] },
+    ]);
+    await waitFor(() =>
+      expect(
+        result.current.entries.some(
+          (e) => e.kind === "text" && e.text === "menyusul setelah reconnect",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+  });
+
+  it("(d) inbox.delivered: chip hilang DAN bubble user muncul dari riwayat", async () => {
+    inboxPayload = [{ id: "inq1", type: "user", payload: { text: "pesan antrean" } }];
+    messagesPayload = [];
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(result.current.inboxItems).toHaveLength(1));
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+
+    inboxPayload = [];
+    messagesDeferred = true;
+    act(() => {
+      latestEs().emit({
+        type: "session.inbox.delivered",
+        data: { sessionID: "ses_1", inboxID: "inq1" },
+      });
+    });
+    expect(result.current.inboxItems).toHaveLength(0);
+
+    await waitFor(() => expect(messagesRequests.length).toBeGreaterThanOrEqual(1));
+    await resolveMessages(0, [
+      { id: "mu9", type: "user", text: "pesan antrean", time: { created: 300 } },
+      { id: "ma9", type: "assistant", content: [{ type: "text", text: "siap" }] },
+    ]);
+    await waitFor(() =>
+      expect(
+        result.current.entries.some((e) => e.kind === "user" && e.text === "pesan antrean"),
+      ).toBe(true),
+    );
+    expect(result.current.inboxItems).toHaveLength(0);
+  });
+
+  it("single-flight + trailing: tiga delivered beruntun selama satu reload menjadi tepat satu rerun", async () => {
+    messagesDeferred = true;
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(messagesRequests.length).toBe(1));
+
+    act(() => {
+      for (const inboxID of ["inq1", "inq2", "inq3"]) {
+        latestEs().emit({
+          type: "session.inbox.delivered",
+          data: { sessionID: "ses_1", inboxID },
+        });
+      }
+    });
+    // Tidak ada fetch paralel baru: yang berjalan tetap satu.
+    expect(messagesRequests).toHaveLength(1);
+
+    await resolveMessages(0, historyPayload);
+    // Trailing berjalan tepat sekali setelah muat pertama selesai.
+    await waitFor(() => expect(messagesRequests.length).toBe(2));
+    await resolveMessages(1, historyPayload);
+
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    expect(messagesRequests).toHaveLength(2);
   });
 });

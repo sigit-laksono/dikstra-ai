@@ -575,52 +575,100 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
 
   const applyEntryEventRef = useRef<(ev: SdkEvent) => void>(() => {});
 
+  // Single-flight untuk reloadHistory (milestone 9 task 3): satu muat
+  // berjalan pada satu waktu; permintaan lain selama itu hanya menandai
+  // sesi yang perlu dimuat sekali lagi sesudahnya (trailing) alih-alih
+  // menembak fetch paralel yang saling menimpah.
+  const reloadInFlightRef = useRef<{ sid: string } | null>(null);
+  const reloadTrailingSidRef = useRef<string | null>(null);
+
   const reloadHistory = useCallback(
     async (sid: string) => {
-      const seq = ++loadSeqRef.current;
+      if (reloadInFlightRef.current) {
+        reloadTrailingSidRef.current = sid;
+        return;
+      }
+      reloadInFlightRef.current = { sid };
+      let currentSid = sid;
+      let lastSeq = loadSeqRef.current;
       loadingRef.current = true;
       setIsLoadingHistory(true);
       try {
-        for (let attempt = 0; attempt < 4; attempt++) {
-          dirtyRef.current = false;
-          const [messagesRes, permsRes, inboxRes] = await Promise.allSettled([
-            fetchMessages(sid),
-            fetchPermissions(sid),
-            fetchInbox(sid),
-          ]);
-          if (seq !== loadSeqRef.current || sid !== sessionRef.current) return;
-          // Event tiba selama fetch: ulangi supaya snapshot server yang final
-          // menang — tanpa duplikasi karena jalur render berikutnya dedupe per key.
-          if (dirtyRef.current) continue;
-          const messages =
-            messagesRes.status === "fulfilled" && Array.isArray(messagesRes.value)
-              ? messagesRes.value
-              : [];
-          const permissions =
-            permsRes.status === "fulfilled" && Array.isArray(permsRes.value)
-              ? permsRes.value
-              : [];
-          if (inboxRes.status === "fulfilled" && Array.isArray(inboxRes.value)) {
-            applyInbox(normalizeInboxItems(inboxRes.value));
+        for (;;) {
+          reloadTrailingSidRef.current = null;
+          const seq = ++loadSeqRef.current;
+          lastSeq = seq;
+          const applySnapshot = (
+            results: [
+              PromiseSettledResult<SessionMessage[]>,
+              PromiseSettledResult<PermissionRequest[]>,
+              PromiseSettledResult<InboxItem[]>,
+            ],
+          ) => {
+            const [messagesRes, permsRes, inboxRes] = results;
+            const messages =
+              messagesRes.status === "fulfilled" && Array.isArray(messagesRes.value)
+                ? messagesRes.value
+                : [];
+            const permissions =
+              permsRes.status === "fulfilled" && Array.isArray(permsRes.value)
+                ? permsRes.value
+                : [];
+            if (inboxRes.status === "fulfilled" && Array.isArray(inboxRes.value)) {
+              applyInbox(normalizeInboxItems(inboxRes.value));
+            }
+            replaceEntries(
+              entriesFromHistory(messages, permissions, stagedRef.current?.messageID ?? null),
+            );
+          };
+          let stale = false;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            dirtyRef.current = false;
+            const results = await Promise.allSettled([
+              fetchMessages(currentSid),
+              fetchPermissions(currentSid),
+              fetchInbox(currentSid),
+            ]);
+            if (seq !== loadSeqRef.current || currentSid !== sessionRef.current) {
+              stale = true;
+              break;
+            }
+            // Event blok tiba selama fetch: coba lagi supaya snapshot server
+            // yang final menang. Percobaan habis dalam keadaan kotor pun
+            // snapshot terakhir tetap diterapkan (bukan dibuang) — event
+            // yang ditahan diputar ulang sesudahnya dan guard per blok
+            // mencegah dobel. Tanpa ini, run panjang yang aktif tidak akan
+            // pernah menampilkan riwayat.
+            if (!dirtyRef.current || attempt === 3) {
+              applySnapshot(results);
+              break;
+            }
           }
-          replaceEntries(
-            entriesFromHistory(messages, permissions, stagedRef.current?.messageID ?? null),
-          );
+          if (!stale) {
+            // Putar ulang event yang ditahan selama loading (guard per blok mencegah dobel).
+            const pending = pendingEventsRef.current;
+            pendingEventsRef.current = [];
+            for (const ev of pending) applyEntryEventRef.current(ev);
+            // Busy dipulihkan dari server setelah riwayat diterapkan (termasuk
+            // untuk reload yang dipicu reconnect SSE).
+            void refreshBusyState(currentSid, seq);
+          }
+          // Keputusan trailing sinkron tanpa await di antaranya, jadi tidak
+          // ada permintaan reload yang bisa hilang di celah ini.
+          const trailing = reloadTrailingSidRef.current;
+          if (trailing && trailing === sessionRef.current) {
+            currentSid = trailing;
+            continue;
+          }
           break;
         }
       } finally {
-        if (seq === loadSeqRef.current) {
+        reloadInFlightRef.current = null;
+        if (lastSeq === loadSeqRef.current) {
           loadingRef.current = false;
           setIsLoadingHistory(false);
         }
       }
-      // Putar ulang event yang ditahan selama loading (guard per blok mencegah dobel).
-      const pending = pendingEventsRef.current;
-      pendingEventsRef.current = [];
-      for (const ev of pending) applyEntryEventRef.current(ev);
-      // Busy dipulihkan dari server setelah riwayat diterapkan (termasuk
-      // untuk reload yang dipicu reconnect SSE).
-      void refreshBusyState(sid, seq);
     },
     // applyEntryEvent didefinisikan di bawah via ref pola yang sama seperti callbacks.
     [applyInbox, refreshBusyState, replaceEntries],
