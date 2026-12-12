@@ -16,8 +16,8 @@ Dua tugas, tiap tugas satu commit terpisah yang bisa diuji sendiri dengan matrik
 
 ### Task 1 — Isu 8: event pump server restart dengan backoff (`server.ts:405–414`)
 
-- [ ] Bungkus loop subscribe dalam retry: delay 1s → 2s → 4s … maks 30s, reset setelah subscribe berhasil memberi minimal satu event; log tiap percobaan.
-- [ ] Verifikasi: matikan sementara sumber event (atau suntikkan kegagalan pada subscribe via perubahan lokal sementara) — server tetap menyajikan HTTP/SSE, pump hidup lagi tanpa restart proses, dan event yang datang setelahnya sampai ke klien lama yang masih tersambung.
+- [x] Bungkus loop subscribe dalam retry: delay 1s → 2s → 4s … maks 30s, reset setelah subscribe berhasil memberi minimal satu event; log tiap percobaan.
+- [x] Verifikasi: matikan sementara sumber event (atau suntikkan kegagalan pada subscribe via perubahan lokal sementara) — server tetap menyajikan HTTP/SSE, pump hidup lagi tanpa restart proses, dan event yang datang setelahnya sampai ke klien lama yang masih tersambung.
 
 ### Task 2 — Isu 15: validasi input server (`server.ts:906–932`, `:261`)
 
@@ -41,4 +41,4 @@ Dua tugas, tiap tugas satu commit terpisah yang bisa diuji sendiri dengan matrik
 
 ## Catatan eksekusi
 
-_(Diisi selama eksekusi: hasil sapuan handler lain, skenario pump mati→pulih yang lolos/gagal, dan perubahan `app/README.md`.)_
+**2026-12-12 — Task 1 (isu 8) selesai.** Loop `events.subscribe` dibungkus retry: attempt di-log dengan delay 1s→2s→…→maks 30s, reset ke 0 setelah satu event pertama dari sebuah subscription; stream yang berakhir tanpa event diperlakukan sebagai kegagalan attempt berikutnya. Verifikasi di `PORT=3101` dengan kegagalan subscribe yang disuntikkan sementara (2× throw di awal, sudah dicabut sebelum commit): log menunjukkan `attempt 1, retry in 1000ms` lalu `attempt 2, retry in 2000ms`, `GET /api/workspaces` tetap 200 selama pump down, pump pulih tanpa restart proses, dan event `session.created` dari pembuatan sesi uji sampai ke klien SSE yang sudah tersambung sejak sebelum pemulihan. Sesi uji yang terbuat selama verifikasi dihapus lagi setelahnya.

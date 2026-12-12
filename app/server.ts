@@ -413,12 +413,25 @@ function broadcast(event: unknown) {
 
 const pumpAbort = new AbortController()
 void (async () => {
-  try {
-    for await (const event of opencode.events.subscribe({ signal: pumpAbort.signal })) {
-      broadcast(event)
+  let attempt = 0
+  while (!pumpAbort.signal.aborted) {
+    let gotEvent = false
+    try {
+      for await (const event of opencode.events.subscribe({ signal: pumpAbort.signal })) {
+        if (!gotEvent) {
+          gotEvent = true
+          attempt = 0
+        }
+        broadcast(event)
+      }
+      if (!gotEvent) throw new Error("event stream ended before any event")
+    } catch (err) {
+      if (pumpAbort.signal.aborted) break
+      attempt += 1
+      const delay = Math.min(1000 * 2 ** (attempt - 1), 30000)
+      console.error(`event pump stopped (attempt ${attempt}, retry in ${delay}ms):`, err)
+      await new Promise((resolve) => setTimeout(resolve, delay))
     }
-  } catch (err) {
-    console.error("event pump stopped:", err)
   }
 })()
 
