@@ -176,6 +176,44 @@ function contextDerived(c: ContextUsage | null) {
   return { limit, measured, estimated, used, percent, rows, notes };
 }
 
+export type CollectedMention = {
+  path: string;
+  start: number;
+  end: number;
+  text: string;
+};
+
+/**
+ * Kumpulkan mention file dari teks draft dalam **urutan teks** (milestone 10
+ * task 2): tiap path dicari dari awal teks, kandidat diurutkan berdasarkan
+ * indeksnya, lalu span diklaim berurutan tanpa tumpang-tindih (pada indeks
+ * yang sama, mention yang lebih panjang menang — mis. `@a/b.txt` atas `@a`).
+ * Path yang teksnya sudah tidak ada dilewati; path yang sama dua kali di
+ * teks menghasilkan satu mention (kemunculan pertama), seperti perilaku
+ * lama yang mengandalkan Set mentionPaths.
+ */
+export function collectMentions(text: string, paths: Iterable<string>): CollectedMention[] {
+  const seen = new Set<string>();
+  const candidates: CollectedMention[] = [];
+  for (const path of paths) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const mentionText = `@${path}`;
+    const idx = text.indexOf(mentionText);
+    if (idx < 0) continue;
+    candidates.push({ path, start: idx, end: idx + mentionText.length, text: mentionText });
+  }
+  candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+  const claimed: CollectedMention[] = [];
+  let claimedEnd = -1;
+  for (const c of candidates) {
+    if (c.start < claimedEnd) continue;
+    claimed.push(c);
+    claimedEnd = c.end;
+  }
+  return claimed;
+}
+
 function readAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -657,20 +695,15 @@ export default function Composer(props: ComposerProps) {
         mime: a.mime,
         uri: a.uri,
       }));
-      let from = 0;
-      for (const path of mentionPathsRef.current) {
-        const mentionText = `@${path}`;
-        const idx = text.indexOf(mentionText, from);
-        if (idx < 0) continue;
-        const file = fileCacheRef.current.get(path);
-        const name = file?.name ?? path.split("/").pop() ?? path;
+      for (const m of collectMentions(text, mentionPathsRef.current)) {
+        const file = fileCacheRef.current.get(m.path);
+        const name = file?.name ?? m.path.split("/").pop() ?? m.path;
         files.push({
-          path,
+          path: m.path,
           name,
-          mention: { start: idx, end: idx + mentionText.length, text: mentionText },
+          mention: { start: m.start, end: m.end, text: m.text },
         });
-        meta.push({ name, mentionText });
-        from = idx + mentionText.length;
+        meta.push({ name, mentionText: m.text });
       }
       return { files, meta };
     },
