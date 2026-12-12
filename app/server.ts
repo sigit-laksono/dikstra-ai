@@ -1,7 +1,7 @@
 import { OpenCode } from "@opencode/sdk"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { basename, join, relative, resolve, sep } from "node:path"
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const WORKSPACE = join(import.meta.dir, "workspace")
@@ -158,6 +158,14 @@ function cleanMention(m: any): { start: number; end: number; text: string } | un
   return { start, end, text }
 }
 
+// relative() mengembalikan path absolut bila target beda drive atau UNC
+// (mis. relative("C:\\ws", "D:\\x") === "D:\\x"), jadi cek ".." saja tidak cukup.
+// Cek ini leksikal: symlink/junction di dalam rootDir yang menunjuk keluar tetap lolos.
+function isInsideDir(rootDir: string, target: string): boolean {
+  const inside = relative(rootDir, target)
+  return !!inside && !isAbsolute(inside) && inside !== ".." && !inside.startsWith(".." + sep)
+}
+
 function cleanPromptFiles(raw: any, rootDir: string = WORKSPACE): { files: any[] } | { error: string } {
   if (raw === undefined || raw === null) return { files: [] }
   if (!Array.isArray(raw)) return { error: "files harus array" }
@@ -179,9 +187,10 @@ function cleanPromptFiles(raw: any, rootDir: string = WORKSPACE): { files: any[]
     }
     const rel = typeof f.path === "string" && f.path ? f.path : uri
     if (!rel || rel.includes("://")) return { error: "uri file harus data: (upload) atau path relatif workspace" }
+    // Tolak path absolut dari klien sebelum menyentuh filesystem (statSync ke
+    // path UNC bisa memicu koneksi SMB keluar).
     const abs = resolve(rootDir, rel)
-    const inside = relative(rootDir, abs)
-    if (!inside || inside === ".." || inside.startsWith(".." + sep)) {
+    if (isAbsolute(rel) || !isInsideDir(rootDir, abs)) {
       return { error: "file di luar workspace tidak boleh dilampirkan: " + rel }
     }
     let st
@@ -426,15 +435,78 @@ function json(data: unknown, status = 200) {
 function fail(err: unknown, status = 500) {
   const message = err instanceof Error ? err.message : String(err)
   console.error(message)
-  return json({ error: message }, status)
+  return json({ error: message }, err instanceof HttpError ? err.status : status)
+}
+
+/* ---------- guard akses lokal (milestone 7, ADR-007) ---------- */
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+const PORT = Number(process.env.PORT ?? 3000)
+const HOST = process.env.DIKSTRA_HOST?.trim() || "127.0.0.1"
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"])
+const isLoopbackHost = (h: string) => LOOPBACK_HOSTNAMES.has(h) || h === "::1"
+const isWildcardHost = (h: string) => h === "0.0.0.0" || h === "::" || h === "[::]"
+
+// Hostname yang sah di header Host: loopback, plus alamat spesifik DIKSTRA_HOST
+// bila sengaja di-bind ke luar loopback. Hostname lain ditolak (anti DNS-rebinding).
+const ALLOWED_HOSTNAMES = new Set(LOOPBACK_HOSTNAMES)
+if (!isLoopbackHost(HOST) && !isWildcardHost(HOST)) {
+  ALLOWED_HOSTNAMES.add(HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST.toLowerCase()}]` : HOST.toLowerCase())
+}
+
+// Origin Vite dev server (app/web, strictPort) yang mem-proxy /api/* ke server ini.
+const DEV_ORIGINS = new Set(["http://localhost:5173", "http://127.0.0.1:5173"])
+
+function hostAllowed(url: URL): boolean {
+  const port = url.port ? Number(url.port) : 80
+  return port === PORT && ALLOWED_HOSTNAMES.has(url.hostname.toLowerCase())
+}
+
+// Origin hanya ada bila request datang dari browser. Tanpa Origin (curl, skrip
+// lokal) request dipercaya; dengan Origin, harus same-origin atau Vite dev.
+function originAllowed(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin")
+  if (origin === null) return true
+  if (origin === url.origin) return true
+  return DEV_ORIGINS.has(origin)
+}
+
+// Body POST wajib application/json: request text/plain lintas origin tidak kena
+// preflight CORS, application/json kena — dan server tidak membalas header CORS.
+async function readJson<T>(req: Request, opts: { lenient?: boolean } = {}): Promise<T> {
+  const type = (req.headers.get("content-type") ?? "").toLowerCase()
+  if (!type.startsWith("application/json")) {
+    throw new HttpError(415, "Content-Type harus application/json")
+  }
+  const text = await req.text()
+  if (!text.trim()) return {} as T
+  try {
+    return JSON.parse(text) as T
+  } catch (err) {
+    if (opts.lenient) return {} as T
+    throw err
+  }
 }
 
 const server = Bun.serve({
-  port: Number(process.env.PORT ?? 3000),
+  hostname: HOST,
+  port: PORT,
   idleTimeout: 0,
   async fetch(req) {
     const url = new URL(req.url)
 
+    if (url.pathname.startsWith("/api/")) {
+      if (!hostAllowed(url)) return json({ error: "host tidak diizinkan" }, 403)
+      if (!originAllowed(req, url)) return json({ error: "origin tidak diizinkan" }, 403)
+    }
     // Frontend hasil build (app/web/dist) — satu-satunya frontend sejak
     // cutover milestone 6. Aset statis build disajikan dari dist/,
     // request /api/* tidak pernah jatuh ke blok ini.
@@ -453,8 +525,7 @@ const server = Bun.serve({
       const relPath = url.pathname.replace(/^\/+/, "")
       if (relPath) {
         const filePath = join(distDir, relPath)
-        const inside = relative(distDir, filePath)
-        if (inside && inside !== ".." && !inside.startsWith(".." + sep) && existsSync(filePath) && statSync(filePath).isFile()) {
+        if (isInsideDir(distDir, filePath) && existsSync(filePath) && statSync(filePath).isFile()) {
           return new Response(Bun.file(filePath))
         }
       }
@@ -483,11 +554,10 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/session" && req.method === "POST") {
       try {
-        const body = (await req.json().catch(() => ({}))) as {
+        const body = (await readJson(req, { lenient: true })) as {
           model?: ModelRef
           agent?: string
           directory?: unknown
-          permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
         }
         let directory = WORKSPACE
         if (body.directory !== undefined && body.directory !== null && body.directory !== "") {
@@ -502,7 +572,8 @@ const server = Bun.serve({
           location: { directory },
           agent,
           model: modelRef,
-          permissions: body.permissions ?? defaultPermissions,
+          // Kebijakan permission milik server (DIKSTRA_ASK_SHELL); klien tidak boleh melonggarkannya.
+          permissions: defaultPermissions,
         })
         return json({ sessionID: session.id, model: modelRef, agent: agent ?? (session as any).agent ?? null, directory })
       } catch (err) {
@@ -543,7 +614,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/session/archive" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; archived: boolean }
+        const body = (await readJson(req)) as { sessionID: string; archived: boolean }
         if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
         await opencode.sessions.update({ sessionID: body.sessionID, archived: body.archived !== false })
         return json({ ok: true })
@@ -554,7 +625,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/session/delete" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string }
+        const body = (await readJson(req)) as { sessionID: string }
         if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
         await opencode.sessions.remove({ sessionID: body.sessionID })
         return json({ ok: true })
@@ -675,7 +746,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/agent" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; agent: string }
+        const body = (await readJson(req)) as { sessionID: string; agent: string }
         const agent = cleanAgent(body.agent)
         if (!body.sessionID || !agent) return json({ error: "sessionID dan agent wajib" }, 422)
         await opencode.sessions.switchAgent({ sessionID: body.sessionID, agent })
@@ -687,7 +758,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/model" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; model: ModelRef }
+        const body = (await readJson(req)) as { sessionID: string; model: ModelRef }
         const modelRef = cleanModel(body.model)
         if (!body.sessionID || !modelRef) return json({ error: "sessionID dan model wajib" }, 422)
         await opencode.sessions.switchModel({ sessionID: body.sessionID, model: modelRef })
@@ -703,7 +774,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/workspaces" && req.method === "POST") {
       try {
-        const body = (await req.json().catch(() => ({}))) as { path?: unknown }
+        const body = (await readJson(req, { lenient: true })) as { path?: unknown }
         const checked = validateWorkspacePath(body.path)
         if ("error" in checked) return json({ error: checked.error }, 422)
         return json(workspaceView(registerWorkspace(checked.path)))
@@ -764,7 +835,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/prompt" && req.method === "POST") {
       try {
-        const body = (await req.json()) as {
+        const body = (await readJson(req)) as {
           sessionID: string
           text: string
           delivery?: unknown
@@ -818,7 +889,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/inbox/cancel" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; inboxID: string }
+        const body = (await readJson(req)) as { sessionID: string; inboxID: string }
         if (!body.sessionID || !body.inboxID) return json({ error: "sessionID dan inboxID wajib" }, 422)
         await opencode.sessions.inbox.cancel({ sessionID: body.sessionID, inboxID: body.inboxID })
         return json({ ok: true })
@@ -829,7 +900,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/inbox/delivery" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; inboxID: string; delivery?: unknown }
+        const body = (await readJson(req)) as { sessionID: string; inboxID: string; delivery?: unknown }
         const delivery = cleanDelivery(body.delivery)
         if (!body.sessionID || !body.inboxID || !delivery) {
           return json({ error: "sessionID, inboxID, dan delivery (steer|queue) wajib" }, 422)
@@ -865,7 +936,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/revert/stage" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string; messageID: string; files?: boolean }
+        const body = (await readJson(req)) as { sessionID: string; messageID: string; files?: boolean }
         if (!body.sessionID || !body.messageID) return json({ error: "sessionID dan messageID wajib" }, 422)
         const s: any = (opencode as any).sessions ?? (opencode as any).session
         const out: any = await s.revert.stage({
@@ -881,7 +952,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/revert/clear" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string }
+        const body = (await readJson(req)) as { sessionID: string }
         if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
         const s: any = (opencode as any).sessions ?? (opencode as any).session
         await s.revert.clear({ sessionID: body.sessionID })
@@ -893,7 +964,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/revert/commit" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string }
+        const body = (await readJson(req)) as { sessionID: string }
         if (!body.sessionID) return json({ error: "sessionID wajib" }, 422)
         const s: any = (opencode as any).sessions ?? (opencode as any).session
         await s.revert.commit({ sessionID: body.sessionID })
@@ -905,7 +976,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/permission" && req.method === "POST") {
       try {
-        const body = (await req.json()) as {
+        const body = (await readJson(req)) as {
           sessionID: string
           requestID: string
           decision: "once" | "always" | "reject"
@@ -923,7 +994,7 @@ const server = Bun.serve({
 
     if (url.pathname === "/api/abort" && req.method === "POST") {
       try {
-        const body = (await req.json()) as { sessionID: string }
+        const body = (await readJson(req)) as { sessionID: string }
         const result = await opencode.sessions.interrupt({ sessionID: body.sessionID })
         return json(result)
       } catch (err) {
@@ -935,4 +1006,14 @@ const server = Bun.serve({
   },
 })
 
-console.log(`Dikstra chat spike: http://localhost:${server.port}`)
+console.log(
+  isLoopbackHost(HOST)
+    ? `Dikstra chat spike: http://localhost:${server.port} (bind ${HOST})`
+    : `Dikstra chat spike: http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${server.port}`,
+)
+if (!isLoopbackHost(HOST)) {
+  console.warn(
+    `PERINGATAN: DIKSTRA_HOST=${HOST} bukan loopback — API terbuka ke jaringan TANPA autentikasi. ` +
+      "Siapa pun yang bisa menjangkau alamat ini bisa menjalankan agent di mesin ini.",
+  )
+}
