@@ -765,8 +765,9 @@ export default function App({
     }
   };
 
-  // Composer dipakai di dua layout: hero chat baru (tengah layar, tanpa sesi)
-  // dan footer sesi aktif. Satu elemen agar props tidak diduplikasi.
+  // Composer selalu di footer Layout yang sama (milestone 10 task 1):
+  // satu instance yang tidak pernah unmount saat pindah dari chat baru ke
+  // sesi pertama, jadi draft/lampiran/error lokalnya tidak hilang.
   const composerElement = (
     <Composer
       sessionID={activeSessionId}
@@ -1089,23 +1090,40 @@ export default function App({
           ) : undefined
         }
       >
-        {activeSessionId ? (
         <Layout
           height="fill"
           contentWidth={768}
           content={
-            <LayoutContent padding={6} ref={threadScrollRef} label="Percakapan">
-              <VStack gap={4}>
-                {activeSession && (
-                  <Heading level={1}>{sessionTitle(activeSession)}</Heading>
-                )}
-                <ThreadView
-                  sessionID={activeSessionId}
-                  thread={thread}
-                  streamScroll={streamScroll}
-                  onFocusComposer={() => composerInputRef.current?.focus()}
-                />
-              </VStack>
+            <LayoutContent
+              padding={6}
+              ref={activeSessionId ? threadScrollRef : undefined}
+              label={activeSessionId ? "Percakapan" : "Percakapan baru"}
+            >
+              {activeSessionId ? (
+                <VStack gap={4}>
+                  {activeSession && (
+                    <Heading level={1}>{sessionTitle(activeSession)}</Heading>
+                  )}
+                  <ThreadView
+                    sessionID={activeSessionId}
+                    thread={thread}
+                    streamScroll={streamScroll}
+                    onFocusComposer={() => composerInputRef.current?.focus()}
+                  />
+                </VStack>
+              ) : (
+                <VStack height="100%" vAlign="center" gap={5}>
+                  <VStack gap={3} hAlign="center">
+                    <img
+                      src="/logo-cipta.svg"
+                      alt="Si Cipta"
+                      width={120}
+                      height={124}
+                    />
+                    <Heading level={1}>Halo, mau buat apa hari ini?</Heading>
+                  </VStack>
+                </VStack>
+              )}
             </LayoutContent>
           }
           footer={
@@ -1159,37 +1177,6 @@ export default function App({
             </LayoutFooter>
           }
         />
-        ) : (
-          <Layout
-            height="fill"
-            contentWidth={768}
-            content={
-              <LayoutContent padding={6} label="Percakapan baru">
-                <VStack height="100%" vAlign="center" gap={5}>
-                  <VStack gap={3} hAlign="center">
-                    <img
-                      src="/logo-cipta.svg"
-                      alt="Si Cipta"
-                      width={120}
-                      height={124}
-                    />
-                    <Heading level={1}>Halo, mau buat apa hari ini?</Heading>
-                  </VStack>
-                  <VStack gap={2} width="100%">
-                    {!thread.isConnected && (
-                      <Banner
-                        status="warning"
-                        title="Terputus. Menyambung ulang…"
-                        description="Langkah yang terlewat akan muncul kembali begitu tersambung."
-                      />
-                    )}
-                    {composerElement}
-                  </VStack>
-                </VStack>
-              </LayoutContent>
-            }
-          />
-        )}
       </AppShell>
       <Drawer
         isOpen={changesOpen}
