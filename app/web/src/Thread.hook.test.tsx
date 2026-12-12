@@ -304,6 +304,155 @@ describe("error run live vs riwayat (milestone 11 task 1)", () => {
   });
 });
 
+describe("status retry provider sesaat (milestone 11 task 2)", () => {
+  async function renderActiveSes1() {
+    messagesPayload = [];
+    const hook = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    hook.rerender({ sid: "ses_1" });
+    await waitFor(() => expect(hook.result.current.isLoadingHistory).toBe(false));
+    return hook;
+  }
+
+  function emitRetryScheduled(es: FakeEventSource, attempt: number, message: string) {
+    act(() => {
+      es.emit({
+        type: "session.retry.scheduled",
+        data: {
+          sessionID: "ses_1",
+          assistantMessageID: "ma1",
+          attempt,
+          at: 123,
+          error: { message, status: 429 },
+        },
+      });
+    });
+  }
+
+  it("session.retry.scheduled tampil sebagai status sesaat dan bersih oleh event teks/tool/terminal", async () => {
+    const { result } = await renderActiveSes1();
+    const es = latestEs();
+    act(() => {
+      es.emit({ type: "session.execution.started", data: { sessionID: "ses_1" } });
+    });
+    expect(result.current.retryStatus).toBeNull();
+
+    // Bentuk terbukti dari situs emisi runner retry @opencode/core.
+    emitRetryScheduled(es, 2, "Rate limit");
+    expect(result.current.retryStatus?.attempt).toBe(2);
+    expect(result.current.retryStatus?.message).toContain("Rate limit");
+    // Run sedang menunggu retry: tetap busy (Stop/picker tetap relevan).
+    expect(result.current.isBusy).toBe(true);
+    // Status sesaat, bukan entry permanen di daftar pesan.
+    expect(result.current.entries.some((e) => e.kind === "error")).toBe(false);
+
+    // Event teks berikutnya membersihkan.
+    act(() => {
+      es.emit({
+        type: "session.text.delta",
+        data: { sessionID: "ses_1", assistantMessageID: "ma1", ordinal: 0, delta: "lanjut" },
+      });
+    });
+    await waitFor(() => expect(result.current.retryStatus).toBeNull());
+
+    // Event tool berikutnya juga membersihkan.
+    emitRetryScheduled(es, 3, "Overloaded");
+    expect(result.current.retryStatus?.attempt).toBe(3);
+    act(() => {
+      es.emit({
+        type: "session.tool.input.started",
+        data: { sessionID: "ses_1", id: "c1", name: "shell" },
+      });
+    });
+    await waitFor(() => expect(result.current.retryStatus).toBeNull());
+
+    // Event terminal membersihkan.
+    emitRetryScheduled(es, 4, "Overloaded");
+    expect(result.current.retryStatus?.attempt).toBe(4);
+    act(() => {
+      es.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+    });
+    expect(result.current.retryStatus).toBeNull();
+    expect(result.current.isBusy).toBe(false);
+  });
+
+  it("varian session.status retry (defensif) tampil dan bersih oleh status busy/idle", async () => {
+    const { result } = await renderActiveSes1();
+    const es = latestEs();
+    act(() => {
+      es.emit({ type: "session.execution.started", data: { sessionID: "ses_1" } });
+      es.emit({
+        type: "session.status",
+        data: {
+          sessionID: "ses_1",
+          status: { type: "retry", attempt: 1, message: "Model sibuk", next: 999 },
+        },
+      });
+    });
+    expect(result.current.retryStatus).toEqual({ attempt: 1, message: "Model sibuk" });
+    expect(result.current.isBusy).toBe(true);
+
+    act(() => {
+      es.emit({
+        type: "session.status",
+        data: { sessionID: "ses_1", status: { type: "busy" } },
+      });
+    });
+    expect(result.current.retryStatus).toBeNull();
+
+    act(() => {
+      es.emit({
+        type: "session.status",
+        data: {
+          sessionID: "ses_1",
+          status: { type: "retry", attempt: 1, message: "Model sibuk", next: 999 },
+        },
+      });
+    });
+    expect(result.current.retryStatus?.attempt).toBe(1);
+    act(() => {
+      es.emit({ type: "session.idle", data: { sessionID: "ses_1" } });
+    });
+    expect(result.current.retryStatus).toBeNull();
+    expect(result.current.isBusy).toBe(false);
+  });
+
+  it("retry sesi lain tidak bocor ke sesi aktif, dan ganti sesi membersihkannya", async () => {
+    const { result, rerender } = await renderActiveSes1();
+    const es = latestEs();
+    act(() => {
+      es.emit({
+        type: "session.retry.scheduled",
+        data: {
+          sessionID: "ses_other",
+          assistantMessageID: "mx",
+          attempt: 1,
+          at: 1,
+          error: { message: "bocor" },
+        },
+      });
+      es.emit({
+        type: "session.status",
+        data: {
+          sessionID: "ses_other",
+          status: { type: "retry", attempt: 1, message: "bocor", next: 1 },
+        },
+      });
+    });
+    expect(result.current.retryStatus).toBeNull();
+
+    emitRetryScheduled(es, 1, "Rate limit");
+    expect(result.current.retryStatus?.attempt).toBe(1);
+
+    rerender({ sid: "ses_2" });
+    expect(result.current.retryStatus).toBeNull();
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    expect(result.current.retryStatus).toBeNull();
+  });
+});
+
 describe("busy restore dari server (milestone 9 task 2)", () => {
   it("hasil pemeriksaan sesi lama yang datang belakangan tidak menimpa sesi baru", async () => {
     const { result, rerender } = renderHook(

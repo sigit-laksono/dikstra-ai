@@ -397,6 +397,9 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
   const [isBusy, setIsBusy] = useState(false);
   const [isConnected, setIsConnected] = useState(true);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  // Status retry provider sesaat (milestone 11 task 2): bukan entry permanen,
+  // hanya baris status di dekat daftar pesan selama provider menunggu percobaan ulang.
+  const [retryStatus, setRetryStatus] = useState<{ attempt: number; message: string } | null>(null);
   const [inboxItems, setInboxItems] = useState<QueuedItem[]>([]);
   const [stagedRevert, setStagedRevert] = useState<StagedRevert | null>(null);
 
@@ -714,6 +717,15 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         data.assistantMessageID !== "?"
       ) {
         currentAssistantRef.current = data.assistantMessageID;
+      }
+      // Provider sudah merespons lagi (konten/tool jalan): status retry bersih.
+      // Reasoning ikut dibersihkan karena delta-nya juga tanda generasi lanjut.
+      if (
+        type.startsWith("session.text.") ||
+        type.startsWith("session.tool.") ||
+        type.startsWith("session.reasoning.")
+      ) {
+        setRetryStatus(null);
       }
 
       switch (type) {
@@ -1163,29 +1175,59 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
           // error run ini (milestone 11 task 1). Case failed sengaja tidak
           // membersihkan ref di sini — pembersihannya di applyEntryEvent.
           currentAssistantRef.current = null;
+          setRetryStatus(null);
           setBusy(true);
           break;
         case "session.execution.succeeded":
         case "session.execution.interrupted":
           currentAssistantRef.current = null;
+          setRetryStatus(null);
           setBusy(false);
           callbacksRef.current.onSessionListEvent?.(type, sid);
           break;
         case "session.execution.failed":
+          setRetryStatus(null);
           setBusy(false);
           callbacksRef.current.onSessionListEvent?.(type, sid);
           break;
         case "session.status": {
-          const status = (data.status ?? {}) as { type?: unknown };
-          if (status.type === "busy") setBusy(true);
-          else if (status.type === "idle") {
+          const status = (data.status ?? {}) as {
+            type?: unknown;
+            attempt?: unknown;
+            message?: unknown;
+          };
+          if (status.type === "busy") {
+            setRetryStatus(null);
+            setBusy(true);
+          } else if (status.type === "retry") {
+            // Varian status retry (tipe SDK SessionStatus): defensif — situs
+            // emisinya tidak ditemukan di dist core/server terpasang, tapi
+            // bentuknya terdokumentasi dan event ini memang sudah ter-route.
+            setRetryStatus({
+              attempt: typeof status.attempt === "number" ? status.attempt : 0,
+              message: typeof status.message === "string" ? status.message : "",
+            });
+            setBusy(true);
+          } else if (status.type === "idle") {
             currentAssistantRef.current = null;
+            setRetryStatus(null);
             setBusy(false);
           }
           break;
         }
+        case "session.retry.scheduled": {
+          // Bentuk terbukti dari situs emisi runner retry di @opencode/core:
+          // data {sessionID, assistantMessageID, attempt, at, error}.
+          setRetryStatus({
+            attempt: typeof data.attempt === "number" ? data.attempt : 0,
+            message: errorToText(data.error),
+          });
+          setBusy(true);
+          break;
+        }
         case "session.idle":
           currentAssistantRef.current = null;
+          setRetryStatus(null);
           setBusy(false);
           break;
         default:
@@ -1239,6 +1281,7 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     prevSessionRef.current = sessionID;
     loadSeqRef.current++;
     currentAssistantRef.current = null;
+    setRetryStatus(null);
     pendingEventsRef.current = [];
     dirtyRef.current = false;
     setStaged(null);
@@ -1477,6 +1520,7 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
   return {
     entries,
     isBusy,
+    retryStatus,
     isConnected,
     isLoadingHistory,
     inboxItems,
@@ -1927,6 +1971,12 @@ export function ThreadView({
           ) : null,
         )}
       </ChatMessageList>
+      {thread.retryStatus ? (
+        <Text type="supporting" color="secondary">
+          Mencoba ulang ke-{thread.retryStatus.attempt}
+          {thread.retryStatus.message ? `: ${thread.retryStatus.message}` : ""}
+        </Text>
+      ) : null}
     </VStack>
   );
 }
