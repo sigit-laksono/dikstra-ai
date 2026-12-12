@@ -164,6 +164,146 @@ describe("filter event sesi lain (milestone 9 task 1)", () => {
   });
 });
 
+describe("error run live vs riwayat (milestone 11 task 1)", () => {
+  const failedHistory = [
+    { id: "mu1", type: "user", text: "halo", time: { created: 100 } },
+    {
+      id: "ma1",
+      type: "assistant",
+      content: [{ type: "text", text: "jawaban sebelum gagal" }],
+      error: { message: "provider tumbang" },
+    },
+  ];
+
+  function errorEntries(result: { current: ReturnType<typeof useThread> }) {
+    return result.current.entries.filter((e) => e.kind === "error");
+  }
+
+  it("live: execution.failed setelah teks memakai key error:<assistantID>, reload tetap satu entry", async () => {
+    messagesPayload = [];
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+
+    const es = latestEs();
+    act(() => {
+      es.emit({ type: "session.execution.started", data: { sessionID: "ses_1" } });
+      es.emit({
+        type: "session.text.delta",
+        data: { sessionID: "ses_1", assistantMessageID: "ma1", ordinal: 0, delta: "jawaban sebelum gagal" },
+      });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    act(() => {
+      es.emit({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_1", error: { message: "provider tumbang" } },
+      });
+    });
+    await waitFor(() => expect(errorEntries(result)).toHaveLength(1));
+    expect(errorEntries(result)[0]).toMatchObject({ key: "error:ma1" });
+    expect(result.current.isBusy).toBe(false);
+
+    // Reload lewat reconnect: snapshot riwayat menggantikan entry live dengan
+    // entry berkunci sama — tetap tepat satu error di posisi yang sama.
+    messagesPayload = failedHistory;
+    act(() => {
+      es.onerror?.(new Event("error"));
+    });
+    act(() => {
+      es.onopen?.(new Event("open"));
+    });
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(errorEntries(result)).toHaveLength(1);
+    expect(errorEntries(result)[0]).toMatchObject({ key: "error:ma1" });
+    const keys = result.current.entries.map((e) => e.key);
+    expect(keys.indexOf("error:ma1")).toBe(keys.indexOf("ma1:0") + 1);
+  });
+
+  it("replay: failed yang ditahan selama muat tidak menggandakan error dari snapshot", async () => {
+    messagesDeferred = true;
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(messagesRequests.length).toBe(1));
+
+    const es = latestEs();
+    act(() => {
+      es.emit({
+        type: "session.text.delta",
+        data: { sessionID: "ses_1", assistantMessageID: "ma1", ordinal: 0, delta: " LIVE" },
+      });
+      es.emit({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_1", error: { message: "provider tumbang" } },
+      });
+    });
+    await act(async () => {
+      messagesRequests[0]?.resolve(jsonResponse(failedHistory));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Percobaan pertama kotor -> kedua bersih, baru snapshot + replay diterapkan.
+    await waitFor(() => expect(messagesRequests.length).toBe(2));
+    await act(async () => {
+      messagesRequests[1]?.resolve(jsonResponse(failedHistory));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(errorEntries(result)).toHaveLength(1);
+    expect(errorEntries(result)[0]).toMatchObject({ key: "error:ma1" });
+  });
+
+  it("fallback: failed sebelum part pertama tetap tampil sekali (guard teks identik)", async () => {
+    messagesPayload = [];
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+
+    const es = latestEs();
+    act(() => {
+      es.emit({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_1", error: { message: "langsung gagal" } },
+      });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(errorEntries(result)).toHaveLength(1);
+    expect(errorEntries(result)[0]?.key).toMatch(/^error:\d+:ses_1$/);
+
+    // Event identik kedua tidak menggandakan entry fallback.
+    act(() => {
+      es.emit({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_1", error: { message: "langsung gagal" } },
+      });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(errorEntries(result)).toHaveLength(1);
+  });
+});
+
 describe("busy restore dari server (milestone 9 task 2)", () => {
   it("hasil pemeriksaan sesi lama yang datang belakangan tidak menimpa sesi baru", async () => {
     const { result, rerender } = renderHook(

@@ -360,6 +360,16 @@ export function entriesFromHistory(
           entries.push(entry);
         }
       }
+      // Error run yang tersimpan di riwayat ikut tampil di posisi yang sama
+      // dengan entry live-nya (milestone 11 task 1): key stabil error:<msg.id>
+      // supaya replay live setelah reload tidak menggandakannya.
+      if (msg.error) {
+        entries.push({
+          kind: "error",
+          key: `error:${msg.id}`,
+          message: errorToText(msg.error) || "Run gagal.",
+        });
+      }
     }
     // Tipe lain (idle, agent-switched, model-switched, …) tidak dirender sebagai pesan.
   }
@@ -401,6 +411,11 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
   const loadSeqRef = useRef(0);
   const flushFrameRef = useRef<number | null>(null);
   const errorSeqRef = useRef(0);
+  // ID pesan assistant pada run yang sedang berjalan, dari event teks/reasoning
+  // (milestone 11 task 1). Payload session.execution.failed runtime hanya
+  // {sessionID, error} — tanpa messageID — jadi key stabil entry error live
+  // diturunkan dari sini agar cocok dengan key error:<msg.id> dari riwayat.
+  const currentAssistantRef = useRef<string | null>(null);
   const optimisticSeqRef = useRef(0);
   const callbacksRef = useRef(callbacks);
   // Ref "terbaru" diperbarui lewat effect, bukan saat render (pola yang
@@ -692,6 +707,14 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
       const data = ev.data ?? {};
       const sid = typeof data.sessionID === "string" ? data.sessionID : sessionRef.current;
       const created = typeof ev.created === "number" ? ev.created : Date.now();
+      if (
+        (type.startsWith("session.text.") || type.startsWith("session.reasoning.")) &&
+        typeof data.assistantMessageID === "string" &&
+        data.assistantMessageID &&
+        data.assistantMessageID !== "?"
+      ) {
+        currentAssistantRef.current = data.assistantMessageID;
+      }
 
       switch (type) {
         case "session.text.started": {
@@ -1017,11 +1040,25 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         case "session.execution.failed": {
           const message =
             errorToText(data.error) || "Run gagal.";
-          upsert({
-            kind: "error",
-            key: `error:${++errorSeqRef.current}:${sid ?? "nosession"}`,
-            message,
-          });
+          // Key stabil bila run ini sudah terlihat part-nya (error:<assistantID>,
+          // sama dengan key dari riwayat); bila gagal sebelum part pertama,
+          // fallback sekuens. Guard teks identik mencegah dobel saat replay
+          // pasca-snapshot pada jalur fallback itu. Ref dibersihkan di sini
+          // (bukan di handleEvent) supaya replay event yang ditahan tetap
+          // bisa menurunkan ID-nya dari event teks yang diputar lebih dulu.
+          const assistantID = currentAssistantRef.current;
+          currentAssistantRef.current = null;
+          if (assistantID) {
+            upsert({ kind: "error", key: `error:${assistantID}`, message });
+          } else if (
+            !entriesRef.current.some((e) => e.kind === "error" && e.message === message)
+          ) {
+            upsert({
+              kind: "error",
+              key: `error:${++errorSeqRef.current}:${sid ?? "nosession"}`,
+              message,
+            });
+          }
           break;
         }
         default:
@@ -1122,10 +1159,15 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
 
       switch (type) {
         case "session.execution.started":
+          // Run baru: ID assistant sebelumnya tidak boleh dipakai untuk key
+          // error run ini (milestone 11 task 1). Case failed sengaja tidak
+          // membersihkan ref di sini — pembersihannya di applyEntryEvent.
+          currentAssistantRef.current = null;
           setBusy(true);
           break;
         case "session.execution.succeeded":
         case "session.execution.interrupted":
+          currentAssistantRef.current = null;
           setBusy(false);
           callbacksRef.current.onSessionListEvent?.(type, sid);
           break;
@@ -1136,10 +1178,14 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         case "session.status": {
           const status = (data.status ?? {}) as { type?: unknown };
           if (status.type === "busy") setBusy(true);
-          else if (status.type === "idle") setBusy(false);
+          else if (status.type === "idle") {
+            currentAssistantRef.current = null;
+            setBusy(false);
+          }
           break;
         }
         case "session.idle":
+          currentAssistantRef.current = null;
           setBusy(false);
           break;
         default:
@@ -1192,6 +1238,7 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     if (prevSessionRef.current === sessionID) return;
     prevSessionRef.current = sessionID;
     loadSeqRef.current++;
+    currentAssistantRef.current = null;
     pendingEventsRef.current = [];
     dirtyRef.current = false;
     setStaged(null);

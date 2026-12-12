@@ -16,9 +16,9 @@ Error riwayat (task 1) murni di jalur render yang sudah ada. Retry (task 2) waji
 
 ### Task 1 — Isu 12: error run di riwayat (`Thread.tsx:281`, `api.ts` `SessionMessage.error`)
 
-- [ ] `entriesFromHistory`: untuk pesan assistant dengan `msg.error`, tambahkan entry error dengan key stabil `error:<msg.id>` setelah part-nya.
-- [ ] Entry live `session.execution.failed` (baris 937) memakai key stabil dari `data.messageID` bila ada, supaya replay setelah reload tidak menggandakan error yang sama.
-- [ ] Verifikasi: picu run gagal, reload → error tetap tampil sekali di tempat yang sama.
+- [x] `entriesFromHistory`: untuk pesan assistant dengan `msg.error`, tambahkan entry error dengan key stabil `error:<msg.id>` setelah part-nya.
+- [x] Entry live `session.execution.failed` (baris 937) memakai key stabil dari `data.messageID` bila ada, supaya replay setelah reload tidak menggandakan error yang sama.
+- [x] Verifikasi: picu run gagal, reload → error tetap tampil sekali di tempat yang sama.
 
 ### Task 2 — Isu 13: status retry provider (`Thread.tsx:1039`)
 
@@ -44,4 +44,4 @@ Error riwayat (task 1) murni di jalur render yang sudah ada. Retry (task 2) waji
 
 ## Catatan eksekusi
 
-_(Diisi selama eksekusi: bentuk event retry hasil tangkapan, angka ukur payload `GET /api/messages`, dukungan limit/cursor SDK, dan skenario yang lolos/gagal per tugas.)_
+**2026-12-12 — Task 1 (isu 12) selesai, dengan penyesuaian strategi key dari bukti runtime.** Probe bentuk event di SDK terpasang 2.5.1: skema `Execution.Failed` di `@opencode/schema` adalah `{...Base, error}` dengan `Base = {sessionID}` — payload `session.execution.failed` runtime **tidak membawa `messageID`/`assistantMessageID`** sama sekali, jadi bullet “dari `data.messageID` bila ada” tidak bisa dipakai apa adanya. Strategi penggantinya: klien melacak `assistantMessageID` dari event teks/reasoning run yang sedang berjalan (`currentAssistantRef` di `useThread`, dibersihkan pada `execution.started/succeeded/interrupted`, `session.idle`/status idle, dan ganti sesi) dan entry live memakai key `error:<assistantID>` yang sama dengan key riwayat; pembersihan ref untuk `failed` sengaja di `applyEntryEvent` (bukan `handleEvent`) supaya replay event yang ditahan pasca-snapshot tetap menurunkan ID dari event teks yang diputar lebih dulu. Bila run gagal sebelum part pertama (ref kosong), dipakai fallback sekuens lama plus guard teks identik agar replay tidak menggandakan. Sisi riwayat murni: `entriesFromHistory` menambah entry `error:<msg.id>` setelah part pesan assistant ber-`msg.error` (`errorToText` yang sudah ada menangani bentuk `SessionStructuredError` SDK). Verifikasi unit/hook (ruang lingkup jujur seperti M9–M10 — pemicuan gagal provider nyata di browser tidak dijalankan di sesi ini): (1) `Thread.test.ts` — urutan key `[msg:u1, a1:0, error:a1, error:a2, a3:0]`, pesan tanpa part tetap ber-error, pesan sukses tanpa entry error; (2) hook live — `execution.failed` setelah teks memakai `error:ma1`, lalu reload via reconnect dengan snapshot ber-error tetap tepat satu entry di posisi setelah teksnya; (3) hook replay — teks + failed yang ditahan selama muat diterapkan atas snapshot ber-error tanpa dobel; (4) hook fallback — failed tanpa part tampil sekali dengan key sekuens dan event identik kedua tidak menggandakan. Suite total 26/26 hijau.

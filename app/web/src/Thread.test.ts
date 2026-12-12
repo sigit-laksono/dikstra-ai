@@ -104,6 +104,33 @@ describe("entriesFromHistory", () => {
     expect(entries.map((e) => e.key)).toEqual(["msg:m1", "R:m2:0", "m2:0", "tool:c1", "tool:c2", "m2:1", "perm:per1"]);
   });
 
+  it("merender msg.error assistant sebagai entry error berkunci stabil setelah part-nya (milestone 11 task 1)", () => {
+    const withError: SessionMessage[] = [
+      { id: "u1", type: "user", text: "halo" },
+      {
+        id: "a1",
+        type: "assistant",
+        content: [{ type: "text", text: "sebelum gagal" }],
+        error: { message: "provider tumbang", status: 429 },
+      },
+      // Gagal sebelum part pertama: tetap dapat entry error di posisinya.
+      { id: "a2", type: "assistant", content: [], error: { message: "langsung gagal" } },
+      // Pesan sukses tanpa error tidak menghasilkan entry error.
+      { id: "a3", type: "assistant", content: [{ type: "text", text: "baik-baik saja" }] },
+    ];
+    const entries = entriesFromHistory(withError, [], null);
+    expect(entries.map((e) => e.key)).toEqual(["msg:u1", "a1:0", "error:a1", "error:a2", "a3:0"]);
+
+    const err1 = entries[2];
+    expect(err1.kind).toBe("error");
+    if (err1.kind === "error") {
+      expect(err1.message).toContain("provider tumbang");
+      expect(err1.message).toContain("status: 429");
+    }
+    const err2 = entries[3];
+    expect(err2).toMatchObject({ kind: "error", message: "langsung gagal" });
+  });
+
   it("menghasilkan daftar kosong untuk riwayat kosong tanpa permission", () => {
     expect(entriesFromHistory([], [], null)).toEqual([]);
   });
