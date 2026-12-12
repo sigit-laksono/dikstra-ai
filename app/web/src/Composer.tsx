@@ -358,18 +358,28 @@ export default function Composer(props: ComposerProps) {
   const selectAgent = useCallback(
     (id: string) => {
       if (!agentsList.some((a) => a.id === id)) return;
+      const prevSelectedAgent = selectedAgent;
       setSelectedAgent(id);
       localStorage.setItem(LS_AGENT, id);
       const sid = sessionIDRef.current;
       if (sid && !busyRef.current) {
-        void applyToSession(() => setSessionAgent(sid, id), "mode agent");
+        void applyToSession(() => setSessionAgent(sid, id), "mode agent").then((ok) => {
+          if (!ok) {
+            // Gagal di server: picker + localStorage kembali ke pilihan lama
+            // (pesan error sudah ditampilkan applyToSession).
+            setSelectedAgent(prevSelectedAgent);
+            localStorage.setItem(LS_AGENT, prevSelectedAgent);
+          }
+        });
       }
     },
-    [agentsList, applyToSession],
+    [agentsList, applyToSession, selectedAgent],
   );
 
   const selectModel = useCallback(
     (model: ModelRef, list: ModelProvider[] = providers) => {
+      const prevSelectedModel = selectedModel;
+      const prevSelectedVariant = selectedVariant;
       setSelectedModel(model);
       localStorage.setItem(LS_MODEL, `${model.providerID}/${model.id}`);
       const variants =
@@ -386,15 +396,28 @@ export default function Composer(props: ComposerProps) {
       if (sid && !busyRef.current) {
         const ref = modelRefFor(model, variant);
         if (ref) {
-          void applyToSession(() => setSessionModel(sid, ref), "model");
+          void applyToSession(() => setSessionModel(sid, ref), "model").then((ok) => {
+            if (!ok) {
+              setSelectedModel(prevSelectedModel);
+              if (prevSelectedModel) {
+                localStorage.setItem(LS_MODEL, `${prevSelectedModel.providerID}/${prevSelectedModel.id}`);
+              } else {
+                localStorage.removeItem(LS_MODEL);
+              }
+              setSelectedVariant(prevSelectedVariant);
+              if (prevSelectedVariant) localStorage.setItem(LS_VARIANT, prevSelectedVariant);
+              else localStorage.removeItem(LS_VARIANT);
+            }
+          });
         }
       }
     },
-    [applyToSession, modelRefFor, providers, selectedVariant],
+    [applyToSession, modelRefFor, providers, selectedModel, selectedVariant],
   );
 
   const selectVariant = useCallback(
     (variant: string | null) => {
+      const prevSelectedVariant = selectedVariant;
       setSelectedVariant(variant);
       if (variant) localStorage.setItem(LS_VARIANT, variant);
       else localStorage.removeItem(LS_VARIANT);
@@ -402,11 +425,17 @@ export default function Composer(props: ComposerProps) {
       if (sid && !busyRef.current && selectedModel) {
         const ref = modelRefFor(selectedModel, variant);
         if (ref) {
-          void applyToSession(() => setSessionModel(sid, ref), "tingkat thinking");
+          void applyToSession(() => setSessionModel(sid, ref), "tingkat thinking").then((ok) => {
+            if (!ok) {
+              setSelectedVariant(prevSelectedVariant);
+              if (prevSelectedVariant) localStorage.setItem(LS_VARIANT, prevSelectedVariant);
+              else localStorage.removeItem(LS_VARIANT);
+            }
+          });
         }
       }
     },
-    [applyToSession, modelRefFor, selectedModel],
+    [applyToSession, modelRefFor, selectedModel, selectedVariant],
   );
 
   /* ---------- muat katalog agent/model ---------- */
@@ -794,7 +823,9 @@ export default function Composer(props: ComposerProps) {
   const handleStop = useCallback(() => {
     const sid = sessionIDRef.current;
     if (!sid) return;
-    void abortSession(sid).catch(() => {});
+    void abortSession(sid).catch((err) => {
+      setComposerError(`Gagal menghentikan run: ${errorMessage(err)}`);
+    });
   }, []);
 
   /* ---------- label picker ---------- */
