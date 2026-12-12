@@ -13,6 +13,7 @@ import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
+import { Lightbox } from "@astryxdesign/core/Lightbox";
 import { Markdown } from "@astryxdesign/core/Markdown";
 import { HStack, Stack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
@@ -1378,6 +1379,13 @@ const UserBlockView = memo(function UserBlockView({
   // sama seperti affordance lama.
   const { getContainerProps, getContentRevealProps } = useContainerReveal();
   const [isStaging, setIsStaging] = useState(false);
+  // Lampiran gambar bisa dibuka fullscreen (Lightbox) untuk dilihat ulang;
+  // kalau satu pesan punya beberapa gambar, Lightbox menjadi gallery.
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const images = entry.attachments.filter(
+    (m): m is AttachMeta & { uri: string } =>
+      !!m.uri && !!m.mime?.startsWith("image/"),
+  );
   return (
     <Stack {...getContainerProps({})}>
       <ChatMessage sender="user">
@@ -1393,22 +1401,27 @@ const UserBlockView = memo(function UserBlockView({
           <VStack gap={2}>
             {entry.attachments.length > 0 && (
               <HStack gap={1.5} wrap="wrap">
-                {entry.attachments.map((meta, i) =>
-                  meta.uri && meta.mime?.startsWith("image/") ? (
+                {entry.attachments.map((meta, i) => {
+                  if (!meta.uri || !meta.mime?.startsWith("image/")) {
+                    return (
+                      <Token
+                        key={`${meta.name}:${i}`}
+                        label={meta.mentionText || `[file: ${meta.name || "file"}]`}
+                        size="sm"
+                      />
+                    );
+                  }
+                  const imageIndex = images.findIndex((img) => img === meta);
+                  return (
                     <Thumbnail
                       key={`${meta.name}:${i}`}
                       src={meta.uri}
                       alt={meta.name || "lampiran"}
                       label={meta.name}
+                      onClick={() => setLightboxIndex(imageIndex)}
                     />
-                  ) : (
-                    <Token
-                      key={`${meta.name}:${i}`}
-                      label={meta.mentionText || `[file: ${meta.name || "file"}]`}
-                      size="sm"
-                    />
-                  ),
-                )}
+                  );
+                })}
               </HStack>
             )}
             {entry.text && <Markdown density="compact">{entry.text}</Markdown>}
@@ -1437,6 +1450,22 @@ const UserBlockView = memo(function UserBlockView({
             />
           </span>
         </HStack>
+      )}
+      {images.length > 0 && (
+        <Lightbox
+          isOpen={lightboxIndex !== null}
+          onOpenChange={(open) => {
+            if (!open) setLightboxIndex(null);
+          }}
+          media={images.map((m) => ({
+            src: m.uri,
+            alt: m.name || "lampiran",
+            caption: m.name || undefined,
+          }))}
+          index={lightboxIndex ?? 0}
+          onIndexChange={setLightboxIndex}
+          hasZoom
+        />
       )}
     </Stack>
   );
@@ -1674,6 +1703,14 @@ export function ThreadView({
   if (!sessionID) {
     return (
       <EmptyState
+        icon={
+          <img
+            src="/logo-cipta.svg"
+            alt=""
+            width={72}
+            height={75}
+          />
+        }
         title="Mulai percakapan"
         description="Agent berjalan di workspace lokal. Setiap langkah tool akan terlihat di sini — tulis pesan untuk memulai."
         actions={focusButton}

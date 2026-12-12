@@ -67,6 +67,41 @@ export function PlusIcon(props: ComponentProps<"svg">) {
   );
 }
 
+export function PanelLeftIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+      <path d="M6 2.5v11" />
+    </Svg>
+  );
+}
+
+export function MoonIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M13.5 9.8A5.5 5.5 0 1 1 6.2 2.5a4.4 4.4 0 0 0 7.3 7.3z" />
+    </Svg>
+  );
+}
+
+export function SunIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="2.6" />
+      <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" />
+    </Svg>
+  );
+}
+
+export function DiffIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 5h9M9 2.8l2.5 2.2L9 7.2" />
+      <path d="M13.5 11h-9M7 8.8L4.5 11l2.5 2.2" />
+    </Svg>
+  );
+}
+
 /** Ring context-window kecil (pengganti ring SVG di UI lama). Persentase dihitung pemanggil. */
 export function ContextRingIcon({
   percent,

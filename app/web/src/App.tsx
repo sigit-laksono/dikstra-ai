@@ -17,7 +17,7 @@ import { Divider } from "@astryxdesign/core/Divider";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { useContainerReveal } from "@astryxdesign/core/hooks";
+import { useContainerReveal, useMediaQuery } from "@astryxdesign/core/hooks";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import {
   SideNav,
@@ -28,6 +28,8 @@ import {
 import { HStack, Stack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { Theme, defineTheme } from "@astryxdesign/core/theme";
+import { neutralTheme } from "@astryxdesign/theme-neutral/built";
 import { TopNav } from "@astryxdesign/core/TopNav";
 import Composer from "./Composer.tsx";
 import { ThreadView, useThread } from "./Thread.tsx";
@@ -43,9 +45,13 @@ import {
 import type { DiffFile, SessionSummary, Workspace } from "./api.ts";
 import {
   ArchiveIcon,
+  DiffIcon,
   FolderIcon,
+  MoonIcon,
+  PanelLeftIcon,
   PlusIcon,
   RestoreIcon,
+  SunIcon,
   TrashIcon,
 } from "./icons.tsx";
 
@@ -53,6 +59,20 @@ import {
 // pengguna terbawa saat berganti UI (server yang sama, origin yang sama).
 const LS_SESSION = "dikstra.session";
 const LS_WORKSPACE = "dikstra.workspace";
+const LS_SIDEBAR_HIDDEN = "dikstra.sidebar-hidden";
+
+// Heading sidebar diperbesar khusus di subtree ini: token text-large
+// bawaan (17px) terasa kecil di samping logo. Nested Theme menimpa
+// token hanya untuk heading, tidak mengubah skala teks lain
+// (Collapsible, EmptyState, dll. tetap memakai token bawaan).
+const headingTheme = defineTheme({
+  name: "dikstra-heading",
+  extends: neutralTheme,
+  tokens: {
+    "--text-large-size": "1.375rem",
+    "--text-large-leading": "1.75rem",
+  },
+});
 
 type BannerState = { status: "success" | "warning" | "error"; message: string };
 
@@ -205,7 +225,13 @@ function SessionNavItem({
   );
 }
 
-export default function App() {
+export default function App({
+  themeMode,
+  onToggleThemeMode,
+}: {
+  themeMode: "light" | "dark";
+  onToggleThemeMode: () => void;
+}) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [archivedSessions, setArchivedSessions] = useState<SessionSummary[]>([]);
@@ -219,6 +245,18 @@ export default function App() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [composerBusy, setComposerBusy] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
+  // Sidebar di layar lebar bisa disembunyikan penuh; pilihan terakhir
+  // dipulihkan dari localStorage. Di bawah breakpoint md AppShell,
+  // sidebar selalu tampil sebagai isi drawer mobile.
+  const [sidebarHidden, setSidebarHidden] = useState(
+    () => localStorage.getItem(LS_SIDEBAR_HIDDEN) === "1",
+  );
+  useEffect(() => {
+    localStorage.setItem(LS_SIDEBAR_HIDDEN, sidebarHidden ? "1" : "0");
+  }, [sidebarHidden]);
+  // Breakpoint md default AppShell adalah 768px (lebar yang sama sudah
+  // termasuk layout lebar), jadi desktop berarti min-width 768px.
+  const isDesktop = useMediaQuery("(min-width: 768px)");
   const [diffFiles, setDiffFiles] = useState<DiffFile[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
@@ -238,7 +276,15 @@ export default function App() {
 
   // Scroll thread digerakkan useChatStreamScroll atas LayoutContent (container scroll-nya).
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
-  const streamScroll = useChatStreamScroll({ scrollRef: threadScrollRef });
+  // Container scroll hanya ter-mount di layout sesi aktif; layout hero
+  // chat baru tidak memasangnya. Hook diaktifkan mengikuti sesi supaya
+  // effect listener-nya berjalan ulang saat container muncul, bukan
+  // sekali di mount awal ketika ref masih kosong (kalau tidak, lock
+  // tidak pernah terbuka dan thread selalu terseret ke bawah).
+  const streamScroll = useChatStreamScroll({
+    scrollRef: threadScrollRef,
+    enabled: activeSessionId !== null,
+  });
   const composerInputRef = useRef<ChatComposerInputHandle | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
@@ -324,6 +370,16 @@ export default function App() {
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? null;
   const crumb = activeSession ? sessionTitle(activeSession) : "Chat baru";
+  // Breadcrumb TopNav: folder tempat sesi aktif tinggal. Judul sesi sendiri
+  // sudah tampil sebagai H1 di thread, jadi TopNav tidak mengulanginya mentah.
+  const activeWorkspaceName = activeSession
+    ? workspaces.find(
+        (w) => normalizeDirKey(w.path) === normalizeDirKey(activeSession.directory),
+      )?.name || basenameOf(activeSession.directory)
+    : null;
+  // Sembunyikan sidebar hanya berlaku di desktop; mobile tetap memakai
+  // drawer bawaan AppShell.
+  const showSidebar = !isDesktop || !sidebarHidden;
 
   const groups = useMemo<SessionGroup[]>(() => {
     const byKey = new Map<string, SessionGroup>();
@@ -709,6 +765,37 @@ export default function App() {
     }
   };
 
+  // Composer dipakai di dua layout: hero chat baru (tengah layar, tanpa sesi)
+  // dan footer sesi aktif. Satu elemen agar props tidak diduplikasi.
+  const composerElement = (
+    <Composer
+      sessionID={activeSessionId}
+      sessionAgent={activeSession?.agent ?? null}
+      sessionModel={activeSession?.model ?? null}
+      workspaces={workspaces}
+      selectedWorkspace={selectedWorkspaceView}
+      onSelectWorkspace={selectWorkspacePath}
+      onOpenAddWorkspaceForm={() => {
+        setWsFormOpen(true);
+        setWsError(null);
+      }}
+      onSessionCreated={handleSessionCreated}
+      isBusy={composerBusy}
+      inputHandleRef={composerInputRef}
+      onOptimisticUserMessage={thread.addOptimisticUser}
+      onConfirmOptimisticUserMessage={thread.confirmOptimisticUser}
+      onRemoveOptimisticUserMessage={thread.removeEntry}
+      queuedItems={thread.inboxItems}
+      onCancelQueuedItem={(id) => {
+        void thread.cancelInboxItem(id);
+      }}
+      onEnqueueQueuedItem={thread.enqueueQueuedItem}
+      hasStagedRevert={thread.stagedRevert !== null}
+      onCommitStagedRevertBeforeSend={thread.commitStagedRevertCore}
+      draftCommand={draftCommand}
+    />
+  );
+
   return (
     <>
       <AppShell
@@ -727,40 +814,101 @@ export default function App() {
         topNav={
           <TopNav
             label="Navigasi utama"
-            startContent={<Text weight="semibold">{crumb}</Text>}
+            startContent={
+              <HStack gap={1.5} vAlign="center">
+                {isDesktop && (
+                  <IconButton
+                    label={
+                      sidebarHidden ? "Tampilkan sidebar" : "Sembunyikan sidebar"
+                    }
+                    tooltip={
+                      sidebarHidden ? "Tampilkan sidebar" : "Sembunyikan sidebar"
+                    }
+                    icon={<Icon icon={PanelLeftIcon} />}
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={!sidebarHidden}
+                    onClick={() => setSidebarHidden((hidden) => !hidden)}
+                  />
+                )}
+                {activeSession && activeWorkspaceName ? (
+                  <HStack gap={1.5} vAlign="center">
+                    <Text type="supporting" color="secondary">
+                      {activeWorkspaceName}
+                    </Text>
+                    <Text type="supporting" color="secondary">
+                      /
+                    </Text>
+                    <Text weight="semibold">{crumb}</Text>
+                  </HStack>
+                ) : (
+                  <Text weight="semibold">{crumb}</Text>
+                )}
+              </HStack>
+            }
             endContent={
-              <Button
-                label="Changes"
-                variant="secondary"
-                size="sm"
-                isDisabled={!activeSessionId || composerBusy}
-                tooltip={
-                  !activeSessionId
-                    ? "Pilih atau buat sesi dulu"
-                    : composerBusy
-                      ? "Tunggu run selesai atau tekan Stop"
-                      : "Lihat perubahan file sesi ini"
-                }
-                endContent={
-                  diffFiles.length > 0 ? (
-                    <Badge
-                      label={`${diffFiles.length} · +${diffTotals(diffFiles).additions} −${diffTotals(diffFiles).deletions}`}
-                    />
-                  ) : undefined
-                }
-                onClick={toggleChanges}
-              />
+              <HStack gap={1.5} vAlign="center">
+                <IconButton
+                  label={
+                    themeMode === "light"
+                      ? "Ganti ke tema gelap"
+                      : "Ganti ke tema terang"
+                  }
+                  tooltip={
+                    themeMode === "light"
+                      ? "Ganti ke tema gelap"
+                      : "Ganti ke tema terang"
+                  }
+                  icon={
+                    <Icon icon={themeMode === "light" ? MoonIcon : SunIcon} />
+                  }
+                  variant="ghost"
+                  size="sm"
+                  onClick={onToggleThemeMode}
+                />
+                <IconButton
+                  label="Perubahan"
+                  tooltip={
+                    !activeSessionId
+                      ? "Pilih atau buat sesi dulu"
+                      : composerBusy
+                        ? "Tunggu run selesai atau tekan Stop"
+                        : "Lihat perubahan file sesi ini"
+                  }
+                  icon={<Icon icon={DiffIcon} />}
+                  variant="ghost"
+                  size="sm"
+                  isDisabled={!activeSessionId || composerBusy}
+                  onClick={toggleChanges}
+                />
+                {diffFiles.length > 0 && (
+                  <Badge
+                    label={`${diffFiles.length} · +${diffTotals(diffFiles).additions} −${diffTotals(diffFiles).deletions}`}
+                  />
+                )}
+              </HStack>
             }
           />
         }
         sideNav={
+          showSidebar ? (
           <SideNav
             aria-label="Sesi dan workspace"
             header={
-              <SideNavHeading
-                heading="Dikstra"
-                subheading="chat spike · opencode sdk"
-              />
+              <Theme theme={headingTheme} mode={themeMode}>
+                <SideNavHeading
+                  heading="Dikstra"
+                  subheading="Si Cipta"
+                  icon={
+                    <img
+                      src="/logo-cipta.svg"
+                      alt="Logo Dikstra, maskot Si Cipta"
+                      width={30}
+                      height={31}
+                    />
+                  }
+                />
+              </Theme>
             }
             topContent={
               <VStack gap={3}>
@@ -888,11 +1036,15 @@ export default function App() {
                     <Badge label="missing" variant="warning" />
                   ) : undefined
                 }
-                collapsible={{
-                  isCollapsed: collapsedGroups.has(group.key),
-                  onCollapsedChange: (isCollapsed) =>
-                    setGroupCollapsed(group.key, isCollapsed),
-                }}
+                collapsible={
+                  group.items.length > 0
+                    ? {
+                        isCollapsed: collapsedGroups.has(group.key),
+                        onCollapsedChange: (isCollapsed: boolean) =>
+                          setGroupCollapsed(group.key, isCollapsed),
+                      }
+                    : false
+                }
               >
                 {group.items.length > 0
                   ? group.items.map((session) => (
@@ -934,8 +1086,10 @@ export default function App() {
               </>
             )}
           </SideNav>
+          ) : undefined
         }
       >
+        {activeSessionId ? (
         <Layout
           height="fill"
           contentWidth={768}
@@ -1000,36 +1154,42 @@ export default function App() {
                     />
                   </HStack>
                 )}
-                <Composer
-                  sessionID={activeSessionId}
-                  sessionAgent={activeSession?.agent ?? null}
-                  sessionModel={activeSession?.model ?? null}
-                  workspaces={workspaces}
-                  selectedWorkspace={selectedWorkspaceView}
-                  onSelectWorkspace={selectWorkspacePath}
-                  onOpenAddWorkspaceForm={() => {
-                    setWsFormOpen(true);
-                    setWsError(null);
-                  }}
-                  onSessionCreated={handleSessionCreated}
-                  isBusy={composerBusy}
-                  inputHandleRef={composerInputRef}
-                  onOptimisticUserMessage={thread.addOptimisticUser}
-                  onConfirmOptimisticUserMessage={thread.confirmOptimisticUser}
-                  onRemoveOptimisticUserMessage={thread.removeEntry}
-                  queuedItems={thread.inboxItems}
-                  onCancelQueuedItem={(id) => {
-                    void thread.cancelInboxItem(id);
-                  }}
-                  onEnqueueQueuedItem={thread.enqueueQueuedItem}
-                  hasStagedRevert={thread.stagedRevert !== null}
-                  onCommitStagedRevertBeforeSend={thread.commitStagedRevertCore}
-                  draftCommand={draftCommand}
-                />
+                {composerElement}
               </VStack>
             </LayoutFooter>
           }
         />
+        ) : (
+          <Layout
+            height="fill"
+            contentWidth={768}
+            content={
+              <LayoutContent padding={6} label="Percakapan baru">
+                <VStack height="100%" vAlign="center" gap={5}>
+                  <VStack gap={3} hAlign="center">
+                    <img
+                      src="/logo-cipta.svg"
+                      alt="Si Cipta"
+                      width={120}
+                      height={124}
+                    />
+                    <Heading level={1}>Halo, mau buat apa hari ini?</Heading>
+                  </VStack>
+                  <VStack gap={2} width="100%">
+                    {!thread.isConnected && (
+                      <Banner
+                        status="warning"
+                        title="Terputus. Menyambung ulang…"
+                        description="Langkah yang terlewat akan muncul kembali begitu tersambung."
+                      />
+                    )}
+                    {composerElement}
+                  </VStack>
+                </VStack>
+              </LayoutContent>
+            }
+          />
+        )}
       </AppShell>
       <Drawer
         isOpen={changesOpen}
