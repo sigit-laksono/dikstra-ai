@@ -1,0 +1,64 @@
+# Milestone 9 — Stream client dan riwayat
+
+- ADR: [adr.md](adr.md)
+- Milestone sebelumnya: [08 — Pump server dan validasi input](../08-pump-server-dan-validasi-input/task.md)
+- Milestone berikutnya: [10 — Composer dan file mention](../10-composer-dan-file-mention/task.md)
+- Tujuan: memperbaiki inti stream di klien — riwayat sesi berjalan yang tidak termuat (isu 4), status busy yang hilang saat pindah sesi/reload (isu 5), dan event sesi lain yang bocor ke layar "Chat baru" (isu 6) — plus fondasi test yang dipakai milestone 10–11, tanpa mengubah kontrak `/api/*` lama selain endpoint baru `session/active`.
+
+## Prasyarat
+
+- Milestone 8 selesai (pump pulih sendiri; perubahan `server.ts` untuk endpoint baru di sini berurutan setelahnya, bukan paralel).
+- Milestone 7 selesai (guard CSRF + validasi path sudah masuk `server.ts`; endpoint baru di sini ikut tunduk padanya).
+
+## Pola eksekusi
+
+Urutan disengaja dan tidak boleh diacak: fondasi test → filter event (prasyarat busy yang benar) → busy restore → reloadHistory (paling rumit, menyentuh mekanisme yang sama dengan busy). Tiap tugas satu commit terpisah yang ditutup skenario reproduksi audit yang kini harus lolos — bukan sekadar "tidak error".
+
+### Task 0 — Fondasi test
+
+- [ ] Tambah Vitest ke `app/web` (install pakai npm — aturan yang sama seperti dependency web lain di Windows ARM64), script `test`, dan satu smoke test bahwa runner jalan.
+- [ ] Ekstrak fungsi murni yang disentuh milestone ini agar bisa diuji tanpa React: `entriesFromHistory` sudah murni (`Thread.tsx`) — ekspor dari modulnya. (`collectMentions` diekstrak di milestone 10 saat tugas mention dikerjakan.)
+- [ ] Uji awal: `entriesFromHistory` untuk user/assistant/tool/reasoning + staged cut.
+
+### Task 1 — Isu 6: filter event sesi lain (`Thread.tsx:975`)
+
+- [ ] Event ber-`sessionID` ≠ sesi aktif dibuang untuk semua jalur blok/busy/inbox/revert — termasuk saat `sessionRef.current` null (layar "Chat baru"). Tipe daftar sesi (`session.created/archived/unarchived/deleted/renamed`, baris 964) tetap diteruskan.
+- [ ] Event `execution.started/succeeded/failed/interrupted` dan `session.idle` sesi lain diteruskan ke App lewat callback yang sudah ada (`onSessionListEvent`) bila mau merawat indikator busy sidebar (keputusan terbuka ADR-009) — tidak wajib untuk selesai, tetapi dilarang menyentuh `setBusy` sesi aktif.
+- [ ] Verifikasi: prompt berjalan di sesi/tab lain sementara di "Chat baru" → layar tetap tidak busy, "Chat baru" bisa diklik, dan pesan pertama terkirim tanpa `delivery: queue` palsu.
+
+### Task 2 — Isu 5: pulihkan status busy (`Thread.tsx:1109` + server)
+
+- [ ] Langkah verifikasi SDK: probe bentuk persis pemeriksaan sesi aktif di `@opencode/sdk` terpasang (nama method + bentuk hasil). Bila tidak tersedia, pakai fallback ADR-009 dan catat di Catatan eksekusi.
+- [ ] Server: tambah `GET /api/session/active?sessionID=` → `{ active: boolean }` (422 tanpa sessionID; ikut guard milestone 7).
+- [ ] Klien (`api.ts` + `useThread`): panggil saat ganti sesi, setelah `reloadHistory` selesai, dan saat SSE reconnect; terapkan dengan guard sekuens (`loadSeqRef`) agar hasil sesi lama tidak menimpa sesi baru. `setBusy(false)` paksa di baris 1109 diganti urutan ini.
+- [ ] Uji unit: busy-restore dengan hasil seq lama yang datang belakangan tidak menimpa sesi baru (mock fetch/EventSource).
+- [ ] Verifikasi: jalankan prompt panjang, reload halaman / pindah sesi lalu kembali → tombol Stop tampil, picker terkunci, pesan baru masuk antrean; prompt selesai saat di sesi lain → busy kembali `false` setelah pindah balik.
+
+### Task 3 — Isu 4: reloadHistory menerapkan snapshot (`Thread.tsx:557–603`)
+
+- [ ] Simpan hasil fetch terakhir; bila percobaan habis karena kotor, terapkan snapshot terakhir itu (bukan dibuang), lalu putar ulang `pendingEventsRef` seperti sekarang.
+- [ ] Single-flight + trailing: satu `reloadHistory` berjalan; permintaan baru selama berjalan hanya menandai "perlu sekali lagi" dan dijalankan setelah yang berjalan selesai (menggantikan ledakan fetch dari `inbox.delivered`/revert/reconnect).
+- [ ] Pastikan jalur tidak-busy tidak berubah perilaku: fetch bersih pertama langsung diterapkan.
+- [ ] Uji (unit dengan mock seperti Task 0, plus manual): (a) event banjir selama fetch → riwayat tetap muncul; (b) buka sesi yang sedang streaming → bubble user + teks live benar, tanpa dobel; (c) reconnect SSE di tengah run → riwayat menyusul; (d) pesan antrean terkirim (`inbox.delivered`) → chip hilang DAN bubble muncul.
+- [ ] Catat di Catatan eksekusi keputusan urutan snapshot-vs-replay bila ada kasus dobel yang ditemukan saat uji.
+
+### Task 4 — Lint dan gerbang build
+
+- [ ] Jalankan `oxlint` (script `lint` yang ada) dan `tsc -b`; bereskan warning di file yang disentuh milestone ini (terutama ref-saat-render di `useThread` yang memang diubah Task 1–3). Warning di file lain dicatat, tidak dikejar habis.
+- [ ] `bun run build` di `app/web` + `astryx doctor --built dist` hijau; mode dev (`:5173` + proxy `:3000`/port uji) tetap jalan untuk alur utama.
+
+## Definition of Done
+
+- [ ] Tiga skenario Tinggi lolos: riwayat sesi berjalan termuat (buka sesi, reconnect, `inbox.delivered`), busy terpulihkan saat pindah/reload, event sesi lain tidak membocorkan busy ke "Chat baru".
+- [ ] `npm test` hijau dengan cakupan Task 0 + skenario Task 2 (seq lama) dan Task 3 (event banjir).
+- [ ] Endpoint baru `session/active` ikut guard milestone 7 (Origin/Content-Type/Host), kontrak `/api/*` lama tidak berubah, matriks curl milestone 7 tetap lolos.
+- [ ] Build produksi (`tsc` + Vite) dan `astryx doctor` hijau.
+
+## Catatan / risiko
+
+- Task 2 dan Task 3 menyentuh mekanisme yang sama (`reloadHistory`, efek ganti sesi, `loadSeqRef`); kerjakan berurutan dalam satu rangkaian dan jangan paralel antar-branch.
+- Bentuk `session.active()` SDK adalah satu-satunya risiko eksternal milestone ini; probe dilakukan sebelum menulis endpoint, fallback ADR-009 dipakai apa adanya bila tidak tersedia.
+
+## Catatan eksekusi
+
+_(Diisi selama eksekusi: bentuk `session.active()` hasil probe, keputusan urutan snapshot-vs-replay, dan skenario yang lolos/gagal per tugas.)_

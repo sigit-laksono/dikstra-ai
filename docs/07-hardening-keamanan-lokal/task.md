@@ -1,7 +1,7 @@
 # Milestone 7 — Hardening keamanan lokal
 
 - ADR: [adr.md](adr.md)
-- Lanjutan: [08 — Stabilitas stream dan riwayat](../08-stabilitas-stream-dan-riwayat/task.md) (isu 4–15 audit; dikerjakan setelah milestone ini).
+- Lanjutan: [08 — Pump server dan validasi input](../08-pump-server-dan-validasi-input/task.md), milestone pertama dari pecahan milestone 8 lama "Stabilitas stream dan riwayat" menjadi 8–12 (isu 4–15 audit; dikerjakan setelah milestone ini).
 - Tujuan: menutup tiga celah kritis hasil audit — server terekspos LAN tanpa autentikasi, CSRF dari situs mana pun (termasuk eskalasi `permissions` dari klien), dan bypass validasi `@mention` lintas-drive/UNC — tanpa mengubah kontrak API untuk frontend yang sah.
 
 ## Prasyarat

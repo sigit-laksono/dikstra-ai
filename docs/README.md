@@ -15,13 +15,19 @@ Struktur dokumentasi per fase/milestone. Setiap folder milestone berisi:
 | 4 | Thread dan streaming | [adr.md](04-thread-dan-streaming/adr.md) | [task.md](04-thread-dan-streaming/task.md) |
 | 5 | Diff, revert, dan antrean | [adr.md](05-diff-revert-dan-antrean/adr.md) | [task.md](05-diff-revert-dan-antrean/task.md) |
 | 6 | Hardening dan cutover | [adr.md](06-hardening-dan-cutover/adr.md) | [task.md](06-hardening-dan-cutover/task.md) |
+| 7 | Hardening keamanan lokal | [adr.md](07-hardening-keamanan-lokal/adr.md) | [task.md](07-hardening-keamanan-lokal/task.md) |
+| 8 | Pump server dan validasi input | [adr.md](08-pump-server-dan-validasi-input/adr.md) | [task.md](08-pump-server-dan-validasi-input/task.md) |
+| 9 | Stream client dan riwayat | [adr.md](09-stream-client-dan-riwayat/adr.md) | [task.md](09-stream-client-dan-riwayat/task.md) |
+| 10 | Composer dan file mention | [adr.md](10-composer-dan-file-mention/adr.md) | [task.md](10-composer-dan-file-mention/task.md) |
+| 11 | Render error dan retry riwayat | [adr.md](11-render-error-dan-retry-riwayat/adr.md) | [task.md](11-render-error-dan-retry-riwayat/task.md) |
+| 12 | Sesi arsip, workspace, dan request | [adr.md](12-sesi-arsip-workspace-dan-request/adr.md) | [task.md](12-sesi-arsip-workspace-dan-request/task.md) |
 
-Status per 2026-12-12: **milestone 1–6 selesai**. Migrasi frontend tuntas — `bun run start` menyajikan build React + Astryx dari `app/web/dist/`; UI vanilla hanya tersimpan di penanda rollback Git pra-cutover (lihat catatan eksekusi milestone 6).
+Status per 2026-12-12: **milestone 1–6 selesai**; milestone 7 sudah dikerjakan (guard CSRF + validasi path masuk di commit `8665412`; sisa keputusan default `DIKSTRA_ASK_SHELL` dan verifikasi UI penuh tercatat di catatan eksekusinya). Milestone 8 lama "Stabilitas stream dan riwayat" (isu 4–15 audit, 17 tugas) dipecah menjadi milestone 8–12 di atas sebelum commit baseline — milestone 8–12 baru dibuat plan-nya. Migrasi frontend tuntas — `bun run start` menyajikan build React + Astryx dari `app/web/dist/`; UI vanilla hanya tersimpan di penanda rollback Git pra-cutover (lihat catatan eksekusi milestone 6).
 
 ## Prinsip yang berlaku di semua milestone
 
 - `DESIGN.md` lama **dihapus** dan tidak lagi mengikat. Aturan visual mengikuti **bawaan Astryx** (theme-neutral), bukan token custom.
-- Backend `app/server.ts` dan semua endpoint `/api/*` tidak ditulis ulang. Perubahan di server hanya soal static serving hasil build frontend.
+- Backend `app/server.ts` dan semua endpoint `/api/*` tidak ditulis ulang. Perubahan di server hanya soal static serving hasil build frontend — kecuali milestone 7 (hardening keamanan) dan 8–12 (pecahan stabilitas stream/riwayat), yang memang menyentuh `server.ts`/`useThread` tanpa mengubah kontrak endpoint lama untuk klien sah.
 - Cutover selesai di milestone 6: UI vanilla lama (`app/public/index.html`) dihapus dari working tree dan hanya hidup di penanda rollback Git pra-cutover. Folder `docs/` ini adalah rujukan sejarah migrasi; frontend produksi adalah build React + Astryx di `app/web/`.
 - Versi Astryx di-pin exact (status Beta 0.7.x) — core, theme, CLI, dan StyleX mengikuti versi yang sama.
 - Urutan milestone bersifat berurutan: milestone berikutnya baru mulai setelah Definition of Done milestone sebelumnya terpenuhi.
