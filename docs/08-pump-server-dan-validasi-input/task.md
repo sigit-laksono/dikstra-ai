@@ -21,18 +21,18 @@ Dua tugas, tiap tugas satu commit terpisah yang bisa diuji sendiri dengan matrik
 
 ### Task 2 — Isu 15: validasi input server (`server.ts:906–932`, `:261`)
 
-- [ ] `/api/permission`: wajib `sessionID` + `requestID` string dan `decision` ∈ `once|always|reject`, selain itu 422 sebelum memanggil SDK.
-- [ ] `/api/abort`: wajib `sessionID`, selain itu 422 (bukan 500 dari SDK).
-- [ ] Sapuan cepat handler lain untuk celah setara (yang sudah 422 dibiarkan). Catat hasil sapuan di Catatan eksekusi.
-- [ ] Model cadangan `bailu/bailu-2.8` (`pickModel`) diganti fail-fast: bila `DIKSTRA_MODEL` kosong dan config tidak menyediakan model, startup berhenti dengan pesan yang menyebut cara memperbaiki (bukan model diam-diam yang salah).
-- [ ] Verifikasi curl: ketiga kasus → 422/pesan startup jelas; alur approval normal (`DIKSTRA_ASK_SHELL=1`) tetap bisa once/always/reject.
+- [x] `/api/permission`: wajib `sessionID` + `requestID` string dan `decision` ∈ `once|always|reject`, selain itu 422 sebelum memanggil SDK.
+- [x] `/api/abort`: wajib `sessionID`, selain itu 422 (bukan 500 dari SDK).
+- [x] Sapuan cepat handler lain untuk celah setara (yang sudah 422 dibiarkan). Catat hasil sapuan di Catatan eksekusi.
+- [x] Model cadangan `bailu/bailu-2.8` (`pickModel`) diganti fail-fast: bila `DIKSTRA_MODEL` kosong dan config tidak menyediakan model, startup berhenti dengan pesan yang menyebut cara memperbaiki (bukan model diam-diam yang salah).
+- [x] Verifikasi curl: ketiga kasus → 422/pesan startup jelas; alur approval normal (`DIKSTRA_ASK_SHELL=1`) tetap bisa once/always/reject.
 
 ## Definition of Done
 
-- [ ] Pump yang mati hidup lagi sendiri tanpa restart proses (skenario Tinggi isu 8 lolos), server tetap menyajikan HTTP/SSE selama pump dalam backoff.
-- [ ] Isu 15 terverifikasi per task di atas: tidak ada 500 untuk input kosong, tidak ada model diam-diam yang salah; `app/README.md` diperbarui untuk perilaku startup tanpa model dan contoh curl validasi bila berubah.
-- [ ] Guard milestone 7 tidak melemah: matriks curl milestone 7 tetap lolos.
-- [ ] `bun run build` di `app/web` tidak terpengaruh (tidak ada perubahan frontend di milestone ini); mode dev tetap jalan.
+- [x] Pump yang mati hidup lagi sendiri tanpa restart proses (skenario Tinggi isu 8 lolos), server tetap menyajikan HTTP/SSE selama pump dalam backoff.
+- [x] Isu 15 terverifikasi per task di atas: tidak ada 500 untuk input kosong, tidak ada model diam-diam yang salah; `app/README.md` diperbarui untuk perilaku startup tanpa model dan contoh curl validasi bila berubah.
+- [x] Guard milestone 7 tidak melemah: matriks curl milestone 7 tetap lolos.
+- [x] `bun run build` di `app/web` tidak terpengaruh (tidak ada perubahan frontend di milestone ini); mode dev tetap jalan.
 
 ## Catatan / risiko
 
@@ -42,3 +42,5 @@ Dua tugas, tiap tugas satu commit terpisah yang bisa diuji sendiri dengan matrik
 ## Catatan eksekusi
 
 **2026-12-12 — Task 1 (isu 8) selesai.** Loop `events.subscribe` dibungkus retry: attempt di-log dengan delay 1s→2s→…→maks 30s, reset ke 0 setelah satu event pertama dari sebuah subscription; stream yang berakhir tanpa event diperlakukan sebagai kegagalan attempt berikutnya. Verifikasi di `PORT=3101` dengan kegagalan subscribe yang disuntikkan sementara (2× throw di awal, sudah dicabut sebelum commit): log menunjukkan `attempt 1, retry in 1000ms` lalu `attempt 2, retry in 2000ms`, `GET /api/workspaces` tetap 200 selama pump down, pump pulih tanpa restart proses, dan event `session.created` dari pembuatan sesi uji sampai ke klien SSE yang sudah tersambung sejak sebelum pemulihan. Sesi uji yang terbuat selama verifikasi dihapus lagi setelahnya.
+
+**2026-12-12 — Task 2 (isu 15) selesai.** `/api/permission` kini menolak 422 bila `sessionID`/`requestID` bukan string non-kosong atau `decision` di luar `once|always|reject`, dan `/api/abort` menolak 422 bila `sessionID` bukan string non-kosong — sebelum SDK dipanggil. `pickModel` tidak lagi membalikkan fallback `bailu/bailu-2.8`: gagal membaca config atau config tanpa provider/model kini melempar error startup yang menyebut `DIKSTRA_MODEL=provider/model` dan path config sebagai cara memperbaiki. Hasil sapuan handler lain: semua handler POST lain sudah 422 untuk field wajib yang hilang (`sessionID` di archive/delete/prompt/revert, `inboxID` di inbox, `messageID` di revert/stage, agent/model via `cleanAgent`/`cleanModel`, `delivery` via `cleanDelivery`, path via `validateWorkspacePath`) dan handler GET ber-`sessionID` (messages/context/permissions/inbox/diff) sudah 422 via query param — tidak ada celah setara lain yang perlu diubah; spot-check curl mengonfirmasi 422 mereka tetap berlaku. Verifikasi di `PORT=3101` (+`DIKSTRA_ASK_SHELL=1` untuk approval): matriks permission (kosong, sessionID numerik, requestID hilang/numerik, decision bogus → 422; once/always/reject dengan ID palsu lolos validasi dan sampai ke SDK) dan abort (kosong/numerik → 422, string → SDK) lolos; guard milestone 7 tetap 415 untuk `text/plain` dan 403 untuk Origin jahat (termasuk `/api/events`); fail-fast terbukti dengan home kosong (`USERPROFILE`/`HOME` ke folder temp, `DIKSTRA_MODEL` unset) — proses exit di `pickModel` dengan pesan tersebut dan tidak ada listener yang terbuka. Alur approval asli terverifikasi end-to-end: prompt shell memicu request pending nyata, `once` dan `always` dibalas `{"ok":true}` dan run selesai; `reject` dibalas `{"ok":true}` dari request pending asli di sesi workspace temp baru (di sesi biasa rule `always` dari verifikasi sebelumnya persisten sehingga shell jalan tanpa pending — rule tersebut efek samping sesi uji di DB lokal, bukan perubahan kode). `bun run build` di `app/web` hijau, dan smoke mode dev (Vite `:5173` + proxy ke backend uji) hijau termasuk abort kosong via proxy → 422. Semua sesi uji dan workspace temp verifikasi sudah dihapus/dibersihkan; registry workspace kembali seperti semula. `app/README.md` diperbarui: baris `DIKSTRA_MODEL`, bullet validasi input, dan contoh curl `/api/permission`.

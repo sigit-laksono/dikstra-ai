@@ -53,7 +53,7 @@ Prasyarat: provider model terkonfigurasi di `~/.config/opencode/opencode.json` (
 |---|---|
 | `PORT` | Port server (default 3000) |
 | `DIKSTRA_HOST` | Alamat bind server (default `127.0.0.1`). **Tidak ada autentikasi** — jangan isi alamat LAN/`0.0.0.0` kecuali sadar risikonya: siapa pun yang menjangkau alamat itu bisa menjalankan agent di mesin ini. Server mencetak peringatan bila nilainya bukan loopback. |
-| `DIKSTRA_MODEL=provider/model` | Paksa model tertentu (default: model pertama di config) |
+| `DIKSTRA_MODEL=provider/model` | Paksa model tertentu (default: model pertama di config). Bila env ini kosong/tidak valid **dan** config tidak menyediakan provider/model, server berhenti saat startup dengan pesan cara memperbaikinya — tidak ada model cadangan yang dipakai diam-diam. |
 | `DIKSTRA_ASK_SHELL=1` | Setiap perintah shell minta approval dulu (demo alur governance) |
 | `DIKSTRA_API_TARGET` | (Vite dev, `web/`) target proxy `/api/*`, default `http://127.0.0.1:3000` — mis. `http://127.0.0.1:3100` untuk backend di port uji |
 
@@ -65,6 +65,7 @@ Server ini alat single-user lokal tanpa autentikasi (ADR-007, `../docs/07-harden
 - Semua `/api/*` menolak `403` bila header `Host` bukan `localhost`/`127.0.0.1`/`[::1]` dengan port server (anti DNS-rebinding), atau bila header `Origin` ada dan bukan origin server itu sendiri atau Vite dev (`http://localhost:5173`, `http://127.0.0.1:5173`; Vite dipasang `strictPort`).
 - POST ber-body wajib `Content-Type: application/json`, selain itu `415`. Server tidak mengirim header CORS sama sekali, jadi situs lain tidak bisa memanggil API lewat browser.
 - Aturan `permissions` session sepenuhnya milik server (`DIKSTRA_ASK_SHELL`); field `permissions` dari klien diabaikan.
+- Input wajib divalidasi server sebelum memanggil SDK: `/api/permission` butuh `sessionID` + `requestID` string dan `decision` ∈ `once|always|reject`; `/api/abort` butuh `sessionID` string — selain itu `422`.
 - Lampiran `@mention` hanya boleh path relatif di dalam workspace; path absolut, beda drive, dan UNC ditolak `422`. Cek ini leksikal: symlink/junction di dalam workspace yang menunjuk keluar belum ditolak.
 - Risiko yang tersisa: proses lokal lain (bukan browser) tetap bisa memanggil API.
 
@@ -74,6 +75,7 @@ Debugging manual dengan `curl` (tanpa header `Origin` diperlakukan sebagai klien
 curl http://localhost:3000/api/workspaces
 curl -H "Content-Type: application/json" -d '{}' http://localhost:3000/api/session
 curl -H "Content-Type: application/json" -d '{"sessionID":"ses_..."}' http://localhost:3000/api/abort
+curl -H "Content-Type: application/json" -d '{"sessionID":"ses_...","requestID":"per_...","decision":"once"}' http://localhost:3000/api/permission
 ```
 
 ## Struktur

@@ -283,8 +283,16 @@ async function pickModel(): Promise<ModelRef> {
         if (firstKey) return { providerID, id: models[firstKey]?.modelID ?? firstKey }
       }
     }
-  } catch {}
-  return { providerID: "bailu", id: "bailu-2.8" }
+  } catch (err) {
+    throw new Error(
+      `Tidak ada model yang bisa dipilih: gagal membaca konfigurasi provider (${err instanceof Error ? err.message : String(err)}). ` +
+        "Isi DIKSTRA_MODEL=provider/model atau konfigurasi provider dan model di ~/.config/opencode/opencode.json."
+    )
+  }
+  throw new Error(
+    "Tidak ada model terkonfigurasi: DIKSTRA_MODEL kosong/tidak valid (format provider/model) dan config tidak menyediakan provider/model. " +
+      "Isi DIKSTRA_MODEL=provider/model atau konfigurasi provider dan model di ~/.config/opencode/opencode.json (model pertama dari config dipakai otomatis)."
+  )
 }
 
 const model = await pickModel()
@@ -994,6 +1002,11 @@ const server = Bun.serve({
           requestID: string
           decision: "once" | "always" | "reject"
         }
+        if (typeof body.sessionID !== "string" || !body.sessionID) return json({ error: "sessionID wajib" }, 422)
+        if (typeof body.requestID !== "string" || !body.requestID) return json({ error: "requestID wajib" }, 422)
+        if (body.decision !== "once" && body.decision !== "always" && body.decision !== "reject") {
+          return json({ error: "decision harus once, always, atau reject" }, 422)
+        }
         await opencode.permission.reply({
           sessionID: body.sessionID,
           requestID: body.requestID,
@@ -1008,6 +1021,7 @@ const server = Bun.serve({
     if (url.pathname === "/api/abort" && req.method === "POST") {
       try {
         const body = (await readJson(req)) as { sessionID: string }
+        if (typeof body.sessionID !== "string" || !body.sessionID) return json({ error: "sessionID wajib" }, 422)
         const result = await opencode.sessions.interrupt({ sessionID: body.sessionID })
         return json(result)
       } catch (err) {
