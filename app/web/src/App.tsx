@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
@@ -40,6 +40,7 @@ import {
   fetchSessions,
   fetchWorkspaces,
   pickWorkspaceFolder,
+  removeWorkspace,
   setSessionArchived,
 } from "./api.ts";
 import type { DiffFile, SessionSummary, Workspace } from "./api.ts";
@@ -225,6 +226,62 @@ function SessionNavItem({
   );
 }
 
+function WorkspaceGroupItem({
+  group,
+  isSelected,
+  isCollapsed,
+  onCollapsedChange,
+  onClick,
+  onRequestRemove,
+  children,
+}: {
+  group: SessionGroup;
+  isSelected: boolean;
+  isCollapsed: boolean;
+  onCollapsedChange: (isCollapsed: boolean) => void;
+  onClick: () => void;
+  onRequestRemove: (ws: Workspace) => void;
+  children?: ReactNode;
+}) {
+  const { getContainerProps, getContentRevealProps } = useContainerReveal();
+  const ws = group.ws;
+  const name = group.name;
+  return (
+    <Stack {...getContainerProps({})}>
+      <SideNavItem
+        label={name}
+        icon={FolderIcon}
+        isSelected={isSelected}
+        onClick={onClick}
+        endContent={
+          ws && ws.exists === false ? <Badge label="missing" variant="warning" /> : undefined
+        }
+        actions={
+          ws && !ws.isDefault ? (
+            <span {...getContentRevealProps()}>
+              <IconButton
+                label={`Hapus workspace "${name}"`}
+                tooltip="Hapus workspace"
+                icon={<Icon icon={TrashIcon} />}
+                variant="ghost"
+                size="sm"
+                onClick={() => onRequestRemove(ws)}
+              />
+            </span>
+          ) : undefined
+        }
+        collapsible={
+          group.items.length > 0
+            ? { isCollapsed, onCollapsedChange }
+            : false
+        }
+      >
+        {children}
+      </SideNavItem>
+    </Stack>
+  );
+}
+
 export default function App({
   themeMode,
   onToggleThemeMode,
@@ -243,6 +300,8 @@ export default function App({
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SessionSummary | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [pendingRemoveWs, setPendingRemoveWs] = useState<Workspace | null>(null);
+  const [isRemovingWs, setIsRemovingWs] = useState(false);
   const [composerBusy, setComposerBusy] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
   // Sidebar di layar lebar bisa disembunyikan penuh; pilihan terakhir
@@ -775,6 +834,52 @@ export default function App({
     }
   };
 
+  const handleRemoveWsConfirmed = async () => {
+    const ws = pendingRemoveWs;
+    if (!ws) return;
+    setIsRemovingWs(true);
+    try {
+      await removeWorkspace(ws.path);
+      setPendingRemoveWs(null);
+      let list: Workspace[];
+      try {
+        list = await fetchWorkspaces();
+      } catch {
+        list = workspaces.filter(
+          (w) => normalizeDirKey(w.path) !== normalizeDirKey(ws.path),
+        );
+      }
+      setWorkspaces(list);
+      // Workspace terpilih untuk chat baru jatuh ke default; sesi aktif di
+      // dalamnya sengaja tidak dipaksa pindah (task 2) — hanya daftarnya berubah.
+      if (
+        selectedWorkspace &&
+        normalizeDirKey(selectedWorkspace) === normalizeDirKey(ws.path)
+      ) {
+        const def = list.find((w) => w.isDefault) ?? list[0] ?? null;
+        if (def) {
+          selectWorkspacePath(def.path);
+        } else {
+          setSelectedWorkspace(null);
+          localStorage.removeItem(LS_WORKSPACE);
+        }
+      }
+      await reloadSessions();
+      setBanner({
+        status: "success",
+        message: `Workspace "${ws.name}" dihapus dari daftar. Sesi di dalamnya tidak ikut terhapus.`,
+      });
+    } catch (err) {
+      setPendingRemoveWs(null);
+      setBanner({
+        status: "error",
+        message: `Gagal menghapus workspace: ${errorMessage(err)}`,
+      });
+    } finally {
+      setIsRemovingWs(false);
+    }
+  };
+
   // Composer selalu di footer Layout yang sama (milestone 10 task 1):
   // satu instance yang tidak pernah unmount saat pindah dari chat baru ke
   // sesi pertama, jadi draft/lampiran/error lokalnya tidak hilang.
@@ -1031,31 +1136,21 @@ export default function App({
               </Text>
             )}
             {groups.map((group) => (
-              <SideNavItem
+              <WorkspaceGroupItem
                 key={group.key}
-                label={group.name}
-                icon={FolderIcon}
+                group={group}
                 isSelected={
                   !!group.ws &&
                   !!selectedWorkspace &&
                   normalizeDirKey(group.ws.path) ===
                     normalizeDirKey(selectedWorkspace)
                 }
+                isCollapsed={collapsedGroups.has(group.key)}
+                onCollapsedChange={(isCollapsed) =>
+                  setGroupCollapsed(group.key, isCollapsed)
+                }
                 onClick={() => handleGroupClick(group)}
-                endContent={
-                  group.ws && group.ws.exists === false ? (
-                    <Badge label="missing" variant="warning" />
-                  ) : undefined
-                }
-                collapsible={
-                  group.items.length > 0
-                    ? {
-                        isCollapsed: collapsedGroups.has(group.key),
-                        onCollapsedChange: (isCollapsed: boolean) =>
-                          setGroupCollapsed(group.key, isCollapsed),
-                      }
-                    : false
-                }
+                onRequestRemove={setPendingRemoveWs}
               >
                 {group.items.length > 0
                   ? group.items.map((session) => (
@@ -1073,7 +1168,7 @@ export default function App({
                       />
                     ))
                   : undefined}
-              </SideNavItem>
+              </WorkspaceGroupItem>
             ))}
             {showArchived && archivedSessions.length > 0 && (
               <>
@@ -1263,6 +1358,22 @@ export default function App({
         cancelLabel="Batal"
         isActionLoading={isDeleting}
         onAction={() => handleDeleteConfirmed()}
+      />
+      <AlertDialog
+        isOpen={pendingRemoveWs !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen && !isRemovingWs) setPendingRemoveWs(null);
+        }}
+        title={
+          pendingRemoveWs
+            ? `Hapus workspace "${pendingRemoveWs.name}"?`
+            : "Hapus workspace?"
+        }
+        description="Workspace ini berhenti tampil di daftar. Sesi di folder ini tidak ikut terhapus dan bisa tampil lagi bila folder ditambahkan kembali; sesi yang sedang dibuka tidak dipindah."
+        actionLabel="Hapus dari daftar"
+        cancelLabel="Batal"
+        isActionLoading={isRemovingWs}
+        onAction={() => handleRemoveWsConfirmed()}
       />
     </>
   );

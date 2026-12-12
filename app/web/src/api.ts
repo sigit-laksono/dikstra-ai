@@ -73,6 +73,11 @@ export function addWorkspace(path: string): Promise<Workspace> {
   return postJson("/api/workspaces", { path }) as Promise<Workspace>;
 }
 
+/** Hapus workspace dari daftar (sesi di dalamnya tidak ikut terhapus). Server menolak workspace default dengan 422. */
+export function removeWorkspace(path: string): Promise<unknown> {
+  return postJson("/api/workspaces/remove", { path });
+}
+
 /** Buka dialog folder OS (Windows). Mengembalikan null bila user membatalkan. */
 export async function pickWorkspaceFolder(): Promise<Workspace | null> {
   const data = await request<{ workspace: Workspace | null; cancelled: boolean }>(

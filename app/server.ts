@@ -905,6 +905,29 @@ const server = Bun.serve({
       }
     }
 
+    if (url.pathname === "/api/workspaces/remove" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { path?: unknown }
+        if (typeof body.path !== "string" || !body.path.trim()) {
+          return json({ error: "path workspace wajib" }, 422)
+        }
+        const key = workspaceKey(body.path)
+        if (key === workspaceKey(DEFAULT_WORKSPACE.path)) {
+          return json({ error: "workspace default tidak bisa dihapus" }, 422)
+        }
+        const registered = loadWorkspaces()
+        if (!registered.some((w) => workspaceKey(w.path) === key)) {
+          return json({ error: "workspace tidak terdaftar: " + body.path }, 422)
+        }
+        // Hanya entri registry yang dihapus — data sesi di folder itu utuh dan
+        // akan tampil lagi bila workspace ditambahkan kembali (milestone 12 task 2).
+        saveWorkspaces(registered.filter((w) => workspaceKey(w.path) !== key))
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
     if (url.pathname === "/api/files" && req.method === "GET") {
       try {
         const q = url.searchParams.get("q") ?? ""

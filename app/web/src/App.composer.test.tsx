@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 import { defaultThemeSlug, themes } from "./astryx-themes.ts";
-import type { SessionSummary } from "./api.ts";
+import type { SessionSummary, Workspace } from "./api.ts";
 
 const counters = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
 
@@ -57,6 +57,8 @@ function jsonResponse(body: unknown): Response {
 let sessionsPayload: SessionSummary[] = [];
 let archivedPayload: SessionSummary[] = [];
 let messagesPayload: unknown[] = [];
+let workspacesPayload: Workspace[] = [];
+let removeWsCalls: string[] = [];
 
 beforeEach(() => {
   counters.mounts = 0;
@@ -64,6 +66,8 @@ beforeEach(() => {
   sessionsPayload = [];
   archivedPayload = [];
   messagesPayload = [];
+  workspacesPayload = [{ path: "/ws", name: "WS", isDefault: true, exists: true }];
+  removeWsCalls = [];
   localStorage.clear();
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
@@ -103,10 +107,25 @@ beforeEach(() => {
   if (!Element.prototype.scrollIntoView) {
     Element.prototype.scrollIntoView = function () {};
   }
+  // jsdom tidak mengimplementasikan <dialog>.showModal/close yang dipakai AlertDialog Astryx.
+  if (typeof HTMLDialogElement !== "undefined" && !HTMLDialogElement.prototype.showModal) {
+    HTMLDialogElement.prototype.showModal = function () {};
+    HTMLDialogElement.prototype.close = function () {};
+  }
   const fetchMock = vi.fn(async (...args: unknown[]) => {
     const url = String(args[0]);
+    if (url.startsWith("/api/workspaces/remove")) {
+      const init = args[1] as RequestInit | undefined;
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { path?: string };
+      removeWsCalls.push(parsed.path ?? "");
+      workspacesPayload = workspacesPayload.filter((w) => w.path !== parsed.path);
+      // Server nyata berhenti mendaftarkan sesi workspace yang dihapus.
+      sessionsPayload = sessionsPayload.filter((s) => s.directory !== parsed.path);
+      archivedPayload = archivedPayload.filter((s) => s.directory !== parsed.path);
+      return jsonResponse({ ok: true });
+    }
     if (url.startsWith("/api/workspaces")) {
-      return jsonResponse([{ path: "/ws", name: "WS", isDefault: true, exists: true }]);
+      return jsonResponse(workspacesPayload);
     }
     if (url.startsWith("/api/sessions")) {
       return jsonResponse(url.includes("archived=1") ? archivedPayload : sessionsPayload);
@@ -122,6 +141,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -207,5 +227,52 @@ describe("sesi arsip tampil benar (milestone 12 task 1)", () => {
     expect(screen.getByText("Diarsipkan")).toBeTruthy();
     // Riwayat sesi arsip benar-benar dimuat di thread.
     expect(await screen.findByText("halo dari arsip")).toBeTruthy();
+  });
+});
+
+describe("hapus workspace (milestone 12 task 2)", () => {
+  it("dialognya berbeda dari hapus sesi; konfirmasi menghapus dari daftar dan default tidak ditawari", async () => {
+    workspacesPayload = [
+      { path: "/ws", name: "WS", isDefault: true, exists: true },
+      { path: "/other", name: "WS Lain", isDefault: false, exists: true },
+    ];
+    sessionsPayload = [
+      {
+        id: "ses_other",
+        title: "Sesi lain",
+        created: 1,
+        updated: 2,
+        agent: null,
+        model: null,
+        revert: null,
+        directory: "/other",
+      },
+    ];
+    localStorage.setItem("dikstra.workspace", "/other");
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]} mode="light">
+        <App themeMode="light" onToggleThemeMode={() => {}} />
+      </Theme>,
+    );
+
+    expect((await screen.findAllByText("WS Lain")).length).toBeGreaterThanOrEqual(1);
+    // Workspace default tidak pernah ditawari aksi hapus di UI.
+    expect(screen.queryByLabelText('Hapus workspace "WS"')).toBeNull();
+
+    fireEvent.click(await screen.findByLabelText('Hapus workspace "WS Lain"'));
+
+    // Dialog menyebut eksplisit: sesi tidak ikut terhapus, hanya berhenti tampil.
+    expect(await screen.findByText('Hapus workspace "WS Lain"?')).toBeTruthy();
+    expect(screen.getByText(/tidak ikut terhapus/)).toBeTruthy();
+    // Deskripsi dialog workspace berbeda dari dialog hapus sesi yang permanen.
+    expect(screen.getByText(/berhenti tampil di daftar\. Sesi di folder/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText("Hapus dari daftar"));
+
+    await waitFor(() => expect(removeWsCalls).toEqual(["/other"]));
+    await waitFor(() => expect(screen.queryAllByText("WS Lain")).toHaveLength(0));
+    expect(workspacesPayload.some((w) => w.path === "/other")).toBe(false);
+    expect(await screen.findByText(/dihapus dari daftar/)).toBeTruthy();
   });
 });
