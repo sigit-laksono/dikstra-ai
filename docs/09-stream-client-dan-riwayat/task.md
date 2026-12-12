@@ -16,9 +16,9 @@ Urutan disengaja dan tidak boleh diacak: fondasi test → filter event (prasyara
 
 ### Task 0 — Fondasi test
 
-- [ ] Tambah Vitest ke `app/web` (install pakai npm — aturan yang sama seperti dependency web lain di Windows ARM64), script `test`, dan satu smoke test bahwa runner jalan.
-- [ ] Ekstrak fungsi murni yang disentuh milestone ini agar bisa diuji tanpa React: `entriesFromHistory` sudah murni (`Thread.tsx`) — ekspor dari modulnya. (`collectMentions` diekstrak di milestone 10 saat tugas mention dikerjakan.)
-- [ ] Uji awal: `entriesFromHistory` untuk user/assistant/tool/reasoning + staged cut.
+- [x] Tambah Vitest ke `app/web` (install pakai npm — aturan yang sama seperti dependency web lain di Windows ARM64), script `test`, dan satu smoke test bahwa runner jalan.
+- [x] Ekstrak fungsi murni yang disentuh milestone ini agar bisa diuji tanpa React: `entriesFromHistory` sudah murni (`Thread.tsx`) — ekspor dari modulnya. (`collectMentions` diekstrak di milestone 10 saat tugas mention dikerjakan.)
+- [x] Uji awal: `entriesFromHistory` untuk user/assistant/tool/reasoning + staged cut.
 
 ### Task 1 — Isu 6: filter event sesi lain (`Thread.tsx:975`)
 
@@ -61,4 +61,6 @@ Urutan disengaja dan tidak boleh diacak: fondasi test → filter event (prasyara
 
 ## Catatan eksekusi
 
-_(Diisi selama eksekusi: bentuk `session.active()` hasil probe, keputusan urutan snapshot-vs-replay, dan skenario yang lolos/gagal per tugas.)_
+**2026-12-12 — Task 0 selesai.** Vitest terpasang di `app/web` via npm (devDependencies baru: `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/dom` — dua terakhir untuk uji hook Task 2–3 dengan mock fetch/EventSource), script `test` = `vitest run`. `entriesFromHistory` kini diekspor dari `Thread.tsx`; `src/Thread.test.ts` (environment jsdom) menguji pemetaan user/reasoning/text/tool complete+error, reasoning kosong yang dilewati, permission pending, dan staged cut — 4 test hijau, dan `bun run build` tetap hijau (file test ikut ter-typecheck `tsc -b` tanpa masuk bundle).
+
+**Probe SDK untuk Task 2 (dilakukan awal, sebelum Task 0):** di `@opencode/sdk` 2.5.1 terpasang, `opencode.sessions.active()` **ada** — memanggil `GET /api/session/active` di server embedded dan mengembalikan `value.data` sebagai **Record**: idle = `{}`, sesi berjalan = `{"<sessionID>":{"type":"running"}}` (terbukti runtime saat sesi bermodel menjalankan perintah `ping -n 26`: poll pertama langsung non-kosong, `interrupt` → `interrupted:true`, lalu kembali `{}`). Argumen `sessionID`/`directory`/`location` diabaikan (argumennya hanya requestOptions) — endpoint M9 cukup lookup `sessionID` di record tersebut. Fallback turunan-riwayat dari ADR-009 **tidak diperlukan**. Catatan probe: sesi tanpa model langsung `idle` saat prompt (artefak probe, bukan perilaku endpoint).

@@ -278,7 +278,7 @@ function normalizeStagedRevert(raw: unknown): StagedRevert | null {
 }
 
 /** Render ulang riwayat dari GET /api/messages + kartu permission pending (jalur yang sama dengan streaming live). */
-function entriesFromHistory(
+export function entriesFromHistory(
   messages: SessionMessage[],
   permissions: PermissionRequest[],
   stagedMessageID: string | null,
