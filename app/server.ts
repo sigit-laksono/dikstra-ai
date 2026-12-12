@@ -602,6 +602,27 @@ const server = Bun.serve({
       }
     }
 
+    if (url.pathname === "/api/session/active" && req.method === "GET") {
+      const sessionID = url.searchParams.get("sessionID")
+      if (!sessionID) return json({ error: "sessionID wajib" }, 422)
+      try {
+        // SDK: GET /api/session/active di server embedded mengembalikan
+        // Record<sessionID, {type:"running"}> untuk sesi yang agent-nya
+        // sedang berjalan di proses ini; sesi yang tidak ada di record = idle.
+        const result: any = await opencode.sessions.active()
+        const activeMap: any = result?.data ?? result
+        let active = false
+        if (Array.isArray(activeMap)) active = activeMap.includes(sessionID)
+        else if (activeMap instanceof Set) active = activeMap.has(sessionID)
+        else if (activeMap && typeof activeMap === "object") {
+          active = (activeMap as Record<string, unknown>)[sessionID] !== undefined
+        }
+        return json({ active })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
     if (url.pathname === "/api/sessions" && req.method === "GET") {
       try {
         const archived = url.searchParams.get("archived") === "1"

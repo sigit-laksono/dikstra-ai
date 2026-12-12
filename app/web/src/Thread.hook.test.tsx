@@ -29,15 +29,23 @@ function jsonResponse(body: unknown): Response {
   } as Response;
 }
 
+const activeRequests: Array<{ sessionID: string; resolve: (r: Response) => void }> = [];
+
 beforeEach(() => {
   FakeEventSource.instances = [];
+  activeRequests.length = 0;
   vi.stubGlobal("EventSource", FakeEventSource);
   const fetchMock = vi.fn(async (...args: unknown[]) => {
     const url = String(args[0]);
     if (url.startsWith("/api/messages")) return jsonResponse([]);
     if (url.startsWith("/api/permissions")) return jsonResponse([]);
     if (url.startsWith("/api/inbox")) return jsonResponse([]);
-    if (url.startsWith("/api/session/active")) return jsonResponse({ active: false });
+    if (url.startsWith("/api/session/active")) {
+      const sessionID = new URLSearchParams(url.split("?")[1] ?? "").get("sessionID") ?? "";
+      return new Promise<Response>((resolve) => {
+        activeRequests.push({ sessionID, resolve });
+      });
+    }
     return jsonResponse({});
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -135,5 +143,36 @@ describe("filter event sesi lain (milestone 9 task 1)", () => {
       latestEs().emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
     });
     expect(result.current.isBusy).toBe(false);
+  });
+});
+
+describe("busy restore dari server (milestone 9 task 2)", () => {
+  it("hasil pemeriksaan sesi lama yang datang belakangan tidak menimpa sesi baru", async () => {
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useThread(sid, {}),
+      { initialProps: { sid: null as string | null } },
+    );
+
+    rerender({ sid: "ses_1" });
+    await waitFor(() => expect(activeRequests.length).toBeGreaterThanOrEqual(1));
+    expect(activeRequests[0]?.sessionID).toBe("ses_1");
+
+    rerender({ sid: "ses_2" });
+    await waitFor(() => expect(activeRequests.length).toBeGreaterThanOrEqual(2));
+    expect(activeRequests[1]?.sessionID).toBe("ses_2");
+
+    // Sesi baru (ses_2) sedang berjalan: hasilnya datang duluan.
+    await act(async () => {
+      activeRequests[1]?.resolve(jsonResponse({ active: true }));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    await waitFor(() => expect(result.current.isBusy).toBe(true));
+
+    // Hasil basi milik ses_1 (idle) datang belakangan: harus dibuang guard seq/sesi.
+    await act(async () => {
+      activeRequests[0]?.resolve(jsonResponse({ active: false }));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(result.current.isBusy).toBe(true);
   });
 });

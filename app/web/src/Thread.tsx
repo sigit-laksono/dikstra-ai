@@ -27,6 +27,7 @@ import {
   fetchInbox,
   fetchMessages,
   fetchPermissions,
+  fetchSessionActive,
   replyPermission,
   stageRevert as stageRevertApi,
 } from "./api.ts";
@@ -488,6 +489,26 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     if (wasBusy && !value) void refreshInboxRef.current();
   }, []);
 
+  /**
+   * Pulihkan status busy dari server (milestone 9 task 2). Dipanggil di
+   * akhir reloadHistory — yang mencakup pemicu ganti sesi dan reconnect SSE.
+   * Hasil basi (seq sudah tertimpa muat yang lebih baru, atau sesi sudah
+   * berganti) dibuang agar tidak menimpa state sesi yang sedang tampil.
+   */
+  const refreshBusyState = useCallback(
+    async (sid: string, seq: number) => {
+      try {
+        const active = await fetchSessionActive(sid);
+        if (seq !== loadSeqRef.current || sid !== sessionRef.current) return;
+        setBusy(active);
+      } catch {
+        // Pemeriksaan server gagal: pertahankan state dari stream; transisi
+        // berikutnya (event/reload/reconnect) akan memeriksa ulang.
+      }
+    },
+    [setBusy],
+  );
+
   const upsert = useCallback(
     (entry: ThreadEntry) => {
       const idx = indexRef.current.get(entry.key);
@@ -597,9 +618,12 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
       const pending = pendingEventsRef.current;
       pendingEventsRef.current = [];
       for (const ev of pending) applyEntryEventRef.current(ev);
+      // Busy dipulihkan dari server setelah riwayat diterapkan (termasuk
+      // untuk reload yang dipicu reconnect SSE).
+      void refreshBusyState(sid, seq);
     },
     // applyEntryEvent didefinisikan di bawah via ref pola yang sama seperti callbacks.
-    [applyInbox, replaceEntries],
+    [applyInbox, refreshBusyState, replaceEntries],
   );
   const reloadHistoryRef = useRef(reloadHistory);
   reloadHistoryRef.current = reloadHistory;
@@ -1121,10 +1145,13 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
     );
     rebuildIndex();
     setRenderEntries([...entriesRef.current]);
-    setBusy(false);
     if (sessionID) {
+      // Busy tidak dipaksa false: reloadHistory memulihkannya dari server
+      // di akhir muat riwayat (task 2), jadi sesi yang sedang berjalan
+      // langsung tampil busy sejak dibuka kembali.
       void reloadHistoryRef.current(sessionID);
     } else {
+      setBusy(false);
       setIsLoadingHistory(false);
     }
   }, [applyInbox, sessionID, rebuildIndex, setBusy, setStaged]);

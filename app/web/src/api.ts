@@ -313,6 +313,13 @@ export function fetchInbox(sessionID: string): Promise<InboxItem[]> {
   );
 }
 
+/** Apakah sesi sedang menjalankan agent menurut server (milestone 9 task 2). */
+export function fetchSessionActive(sessionID: string): Promise<boolean> {
+  return request<{ active: boolean }>(
+    `/api/session/active?sessionID=${encodeURIComponent(sessionID)}`,
+  ).then((d) => d.active);
+}
+
 export function cancelInbox(sessionID: string, inboxID: string): Promise<unknown> {
   return postJson("/api/inbox/cancel", { sessionID, inboxID });
 }
