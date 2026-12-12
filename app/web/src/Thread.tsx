@@ -972,7 +972,22 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         return;
       }
 
-      if (sid && sessionRef.current && sid !== sessionRef.current) return;
+      if (sid && sid !== sessionRef.current) {
+        // Event sesi lain tidak boleh menyentuh state sesi aktif — termasuk
+        // saat belum ada sesi aktif (layar "Chat baru"). Khusus event
+        // eksekusi diteruskan ke App untuk daftar sesi (tanpa menyentuh
+        // busy/blok sesi aktif); sisanya dibuang.
+        if (
+          type === "session.execution.started" ||
+          type === "session.execution.succeeded" ||
+          type === "session.execution.failed" ||
+          type === "session.execution.interrupted" ||
+          type === "session.idle"
+        ) {
+          callbacksRef.current.onSessionListEvent?.(type, sid);
+        }
+        return;
+      }
 
       // Inbox & revert: state sinkron server yang ditangani segera (tidak
       // ditahan selama muat riwayat) — sama seperti handler lama.
