@@ -330,9 +330,15 @@ export default function App({
         let initialSelected = savedWs?.path ?? defaultWs?.path ?? null;
 
         const savedSessionId = localStorage.getItem(LS_SESSION);
-        const savedSession = savedSessionId
-          ? active.find((s) => s.id === savedSessionId)
+        // Sesi arsip yang terakhir aktif ikut dipulihkan (milestone 12 task 1),
+        // bukan hanya daftar aktif.
+        const savedArchived = savedSessionId
+          ? archived.find((s) => s.id === savedSessionId)
           : undefined;
+        const savedSession = savedSessionId
+          ? (active.find((s) => s.id === savedSessionId) ?? savedArchived)
+          : undefined;
+        if (savedArchived) setShowArchived(true);
         if (savedSession) {
           setActiveSessionId(savedSession.id);
           const sessionWs = wsList.find(
@@ -367,8 +373,12 @@ export default function App({
         )
       : undefined) ??
     defaultWorkspace;
+  // Sesi arsip yang sedang dibuka juga tampil benar (judul, breadcrumb,
+  // grup workspace mengikuti) — milestone 12 task 1.
   const activeSession =
-    sessions.find((s) => s.id === activeSessionId) ?? null;
+    sessions.find((s) => s.id === activeSessionId) ??
+    archivedSessions.find((s) => s.id === activeSessionId) ??
+    null;
   const crumb = activeSession ? sessionTitle(activeSession) : "Chat baru";
   // Breadcrumb TopNav: folder tempat sesi aktif tinggal. Judul sesi sendiri
   // sudah tampil sebagai H1 di thread, jadi TopNav tidak mengulanginya mentah.

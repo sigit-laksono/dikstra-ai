@@ -16,9 +16,9 @@ Arsip+batas daftar (task 1) dan hapus workspace (task 2) adalah perubahan data/d
 
 ### Task 1 — Isu 11: sesi arsip tampil benar + batas daftar (`App.tsx:334`, `:370`, `server.ts:520`)
 
-- [ ] `activeSession` dicari di daftar aktif **dan** arsip; judul, breadcrumb, dan grup workspace mengikuti. Pemulihan dari `localStorage` saat boot juga memeriksa daftar arsip.
-- [ ] Server: naikkan batas `sessions.list` per workspace dan hilangkan irisan total 100 yang membuang sesi lama diam-diam (angka final dicatat di Catatan eksekusi; pagination hanya bila SDK mendukung cursor/offset dan jumlah sesi nyata menuntut).
-- [ ] Verifikasi: arsipkan sesi aktif, buka dari grup "Diarsipkan" → judul & breadcrumb benar; sesi lama di luar 100 terakhir bisa dibuka dan dipulihkan.
+- [x] `activeSession` dicari di daftar aktif **dan** arsip; judul, breadcrumb, dan grup workspace mengikuti. Pemulihan dari `localStorage` saat boot juga memeriksa daftar arsip.
+- [x] Server: naikkan batas `sessions.list` per workspace dan hilangkan irisan total 100 yang membuang sesi lama diam-diam (angka final dicatat di Catatan eksekusi; pagination hanya bila SDK mendukung cursor/offset dan jumlah sesi nyata menuntut).
+- [x] Verifikasi: arsipkan sesi aktif, buka dari grup "Diarsipkan" → judul & breadcrumb benar; sesi lama di luar 100 terakhir bisa dibuka dan dipulihkan.
 
 ### Task 2 — Isu 14: hapus workspace (`server.ts` registry + UI sidebar)
 
@@ -47,4 +47,4 @@ Arsip+batas daftar (task 1) dan hapus workspace (task 2) adalah perubahan data/d
 
 ## Catatan eksekusi
 
-_(Diisi selama eksekusi: angka batas daftar final dan alasannya, hasil hitung request sebelum/sesudah task 3, dan skenario yang lolos/gagal per tugas.)_
+**2026-12-12 — Task 1 (isu 11) selesai.** Server: batas `sessions.list` per workspace **50 → 500** dan irisan total `slice(0, 100)` dihapus dari `GET /api/sessions` — angka akhir adalah keputusan pengukuran: jumlah sesi nyata pengguna saat ini 8 (terukur di milestone 11), ringkasan sesi kecil, dan cursor pagination SDK (`SessionListInput.cursor`) memang didukung tetapi belum ada yang menuntutnya; pemicu kunjungan ulang pagination adalah jumlah sesi mendekati 500/workspace (keputusan terbuka ADR-012 dipertahankan). Klien: `activeSession` kini `sessions.find(...) ?? archivedSessions.find(...)`, sehingga judul H1, breadcrumb TopNav (nama workspace + judul), dan sinkronisasi staged-revert dari ringkasan sesi mengikuti sesi arsip yang sedang dibuka; restore boot dari `localStorage` memeriksa daftar arsip dan langsung membuka bagian Diarsipkan bila sesi tersimpan berada di sana. Verifikasi: (1) komponen (`App.composer.test.tsx`) — dengan sesi tersimpan hanya ada di arsip, judul tampil (H1+breadcrumb+item navigasi, bukan “Chat baru”), breadcrumb memuat nama workspace, bagian Diarsipkan terbuka, dan riwayat sesi arsip termuat di thread; (2) server nyata :3101 — dibuat 105 sesi probe dalam 2,2 detik: daftar aktif menjadi 113 dengan **seluruh** probe hadir termasuk yang tertua (batas lama 50/workspace + irisan 100 akan menahan sebagian besar probe ini), probe pertama diarsipkan lalu berpindah benar dari daftar aktif ke `?archived=1`, dan seluruh 105 probe dihapus kembali (daftar kembali 8 aktif / 0 arsip, tanpa sisa).

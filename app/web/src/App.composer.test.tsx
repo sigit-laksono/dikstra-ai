@@ -55,11 +55,15 @@ function jsonResponse(body: unknown): Response {
 }
 
 let sessionsPayload: SessionSummary[] = [];
+let archivedPayload: SessionSummary[] = [];
+let messagesPayload: unknown[] = [];
 
 beforeEach(() => {
   counters.mounts = 0;
   counters.unmounts = 0;
   sessionsPayload = [];
+  archivedPayload = [];
+  messagesPayload = [];
   localStorage.clear();
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
@@ -104,8 +108,10 @@ beforeEach(() => {
     if (url.startsWith("/api/workspaces")) {
       return jsonResponse([{ path: "/ws", name: "WS", isDefault: true, exists: true }]);
     }
-    if (url.startsWith("/api/sessions")) return jsonResponse(sessionsPayload);
-    if (url.startsWith("/api/messages")) return jsonResponse([]);
+    if (url.startsWith("/api/sessions")) {
+      return jsonResponse(url.includes("archived=1") ? archivedPayload : sessionsPayload);
+    }
+    if (url.startsWith("/api/messages")) return jsonResponse(messagesPayload);
     if (url.startsWith("/api/permissions")) return jsonResponse([]);
     if (url.startsWith("/api/inbox")) return jsonResponse([]);
     if (url.startsWith("/api/session/active")) return jsonResponse({ active: false });
@@ -156,5 +162,50 @@ describe("Composer satu instance (milestone 10 task 1)", () => {
     const inputAfter = await screen.findByLabelText("draft stub");
     expect(inputAfter).toBe(input);
     expect((inputAfter as HTMLInputElement).value).toBe("draft penting");
+  });
+});
+
+describe("sesi arsip tampil benar (milestone 12 task 1)", () => {
+  const archivedSession: SessionSummary = {
+    id: "ses_arch",
+    title: "Sesi arsip uji",
+    created: 1,
+    updated: 2,
+    agent: null,
+    model: null,
+    revert: null,
+    directory: "/ws",
+  };
+
+  it("restore boot dari localStorage memeriksa daftar arsip: judul, breadcrumb, dan grup Diarsipkan benar", async () => {
+    archivedPayload = [archivedSession];
+    messagesPayload = [
+      { id: "mu1", type: "user", text: "halo dari arsip", time: { created: 100 } },
+      {
+        id: "ma1",
+        type: "assistant",
+        content: [{ type: "text", text: "jawaban arsip" }],
+      },
+    ];
+    localStorage.setItem("dikstra.session", "ses_arch");
+
+    render(
+      <Theme theme={themes[defaultThemeSlug]} mode="light">
+        <App themeMode="light" onToggleThemeMode={() => {}} />
+      </Theme>,
+    );
+
+    // Judul tampil sebagai H1 thread, breadcrumb TopNav, dan item navigasi —
+    // bukan jatuh ke "Chat baru".
+    const titles = await screen.findAllByText("Sesi arsip uji");
+    expect(titles.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("Chat baru", { selector: "h1" })).toBeNull();
+    // Breadcrumb memuat nama workspace tempat sesi arsip tinggal.
+    expect(screen.getAllByText("WS").length).toBeGreaterThanOrEqual(1);
+    // Bagian Diarsipkan langsung terbuka supaya sesi yang terpilih terlihat.
+    expect(await screen.findByText("Sembunyikan arsip")).toBeTruthy();
+    expect(screen.getByText("Diarsipkan")).toBeTruthy();
+    // Riwayat sesi arsip benar-benar dimuat di thread.
+    expect(await screen.findByText("halo dari arsip")).toBeTruthy();
   });
 });

@@ -675,7 +675,11 @@ const server = Bun.serve({
         const all: any[] = []
         for (const ws of registeredWorkspaces()) {
           try {
-            const list = await opencode.sessions.list({ directory: ws.path, order: "desc", limit: 50, archived })
+            // Batas per workspace dinaikkan 50 -> 500 dan irisan total lama
+            // dihilangkan (milestone 12 task 1): sesi lama tidak lagi dibuang
+            // diam-diam dari daftar. Pagination sejati ditunda sampai jumlah
+            // sesi nyata mendekati batas ini (keputusan terbuka ADR-012).
+            const list = await opencode.sessions.list({ directory: ws.path, order: "desc", limit: 500, archived })
             for (const s of list.data as any[]) {
               if (seenIds.has(s.id)) continue
               seenIds.add(s.id)
@@ -693,7 +697,7 @@ const server = Bun.serve({
           } catch {}
         }
         all.sort((a, b) => b.updated - a.updated)
-        return json(all.slice(0, 100))
+        return json(all)
       } catch (err) {
         return fail(err)
       }
