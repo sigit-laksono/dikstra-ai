@@ -1,6 +1,7 @@
 import { OpenCode } from "@opencode/sdk"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { readdir, stat } from "node:fs/promises"
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -227,34 +228,78 @@ function cleanPromptMentions(raw: any, key: "name" | "id", label: string): { ite
 }
 
 // Daftar file workspace buat picker @mention di composer.
-function listWorkspaceFiles(rootDir: string, query: string): Array<{ path: string; name: string; size: number }> {
-  const out: Array<{ path: string; name: string; size: number }> = []
-  const q = query.toLowerCase()
-  const walk = (dir: string, relBase: string, depth: number) => {
-    if (depth > 8 || out.length >= 500) return
+// Traversal async (tidak memblokir event loop saat picker mengetik);
+// daftar tak-terfilter di-cache per-rootDir dengan TTL pendek dan query
+// difilter/diurutkan dari cache itu — file baru dari agent bisa terlambat
+// muncul sampai TTL lewat (diterima, TTL hanya 3 detik).
+type WorkspaceFileEntry = { path: string; name: string; size: number }
+const FILE_LIST_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "dist",
+  "target",
+  "build",
+  ".next",
+  "__pycache__",
+])
+const FILE_LIST_TTL_MS = 3000
+const FILE_LIST_MAX = 500
+const fileListCache = new Map<string, { expiresAt: number; files: WorkspaceFileEntry[] }>()
+const fileListInFlight = new Map<string, Promise<WorkspaceFileEntry[]>>()
+
+async function walkWorkspaceFiles(rootDir: string): Promise<WorkspaceFileEntry[]> {
+  const out: WorkspaceFileEntry[] = []
+  const walk = async (dir: string, relBase: string, depth: number): Promise<void> => {
+    if (depth > 8 || out.length >= FILE_LIST_MAX) return
     let entries
     try {
-      entries = readdirSync(dir, { withFileTypes: true })
+      entries = await readdir(dir, { withFileTypes: true })
     } catch {
       return
     }
     for (const e of entries) {
-      if (e.name === ".git" || e.name === "node_modules") continue
+      if (FILE_LIST_SKIP_DIRS.has(e.name)) continue
       const rel = relBase ? `${relBase}/${e.name}` : e.name
       if (e.isDirectory()) {
-        walk(join(dir, e.name), rel, depth + 1)
-      } else if (e.isFile() && (!q || rel.toLowerCase().includes(q))) {
+        await walk(join(dir, e.name), rel, depth + 1)
+      } else if (e.isFile()) {
         let size = 0
         try {
-          size = statSync(join(dir, e.name)).size
+          size = (await stat(join(dir, e.name))).size
         } catch {}
         out.push({ path: rel, name: e.name, size })
       }
-      if (out.length >= 500) return
+      if (out.length >= FILE_LIST_MAX) return
     }
   }
-  walk(rootDir, "", 0)
+  await walk(rootDir, "", 0)
   return out.sort((a, b) => a.path.localeCompare(b.path))
+}
+
+async function listWorkspaceFiles(rootDir: string, query: string): Promise<WorkspaceFileEntry[]> {
+  const cached = fileListCache.get(rootDir)
+  let all: WorkspaceFileEntry[]
+  if (cached && cached.expiresAt > Date.now()) {
+    all = cached.files
+  } else {
+    let pending = fileListInFlight.get(rootDir)
+    if (!pending) {
+      pending = walkWorkspaceFiles(rootDir)
+        .then((files) => {
+          fileListCache.set(rootDir, { expiresAt: Date.now() + FILE_LIST_TTL_MS, files })
+          return files
+        })
+        .finally(() => {
+          fileListInFlight.delete(rootDir)
+        })
+      fileListInFlight.set(rootDir, pending)
+    }
+    all = await pending
+  }
+  const q = query.toLowerCase()
+  return q ? all.filter((f) => f.path.toLowerCase().includes(q)) : [...all]
 }
 
 function variantIds(raw: any): string[] {
@@ -869,7 +914,7 @@ const server = Bun.serve({
           if (!ws) return json({ error: "workspace belum terdaftar: " + dir }, 422)
           rootDir = ws.path
         }
-        return json(listWorkspaceFiles(rootDir, q))
+        return json(await listWorkspaceFiles(rootDir, q))
       } catch (err) {
         return fail(err)
       }
