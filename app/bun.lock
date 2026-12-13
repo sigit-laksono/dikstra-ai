@@ -6,6 +6,7 @@
       "name": "dikstra-app",
       "dependencies": {
         "@opencode/sdk": "^2.5.1",
+        "jsonc-parser": "3.3.1",
       },
     },
   },

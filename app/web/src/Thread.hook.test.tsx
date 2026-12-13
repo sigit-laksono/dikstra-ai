@@ -115,6 +115,44 @@ describe("filter event sesi lain (milestone 9 task 1)", () => {
     expect(result.current.isBusy).toBe(false);
   });
 
+  it("permission dan status sesi lain diteruskan ke App tanpa menyentuh sesi aktif (milestone 13)", async () => {
+    const onBusyChange = vi.fn();
+    const onSessionListEvent = vi.fn();
+    const { result } = renderHook(
+      ({ sid }: { sid: string | null }) =>
+        useThread(sid, { onBusyChange, onSessionListEvent }),
+      { initialProps: { sid: "ses_1" as string | null } },
+    );
+    await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
+
+    act(() => {
+      latestEs().emit({
+        type: "permission.asked",
+        data: { sessionID: "ses_other", id: "per_1", action: "shell", resources: ["*"] },
+      });
+    });
+    expect(onSessionListEvent).toHaveBeenCalledWith("permission.asked", "ses_other");
+    expect(result.current.entries.some((e) => e.kind === "permission")).toBe(false);
+    expect(result.current.isBusy).toBe(false);
+
+    act(() => {
+      latestEs().emit({
+        type: "session.status",
+        data: { sessionID: "ses_other", status: { type: "busy" } },
+      });
+    });
+    expect(onSessionListEvent).toHaveBeenCalledWith("session.status", "ses_other", "busy");
+    expect(result.current.isBusy).toBe(false);
+
+    act(() => {
+      latestEs().emit({
+        type: "permission.replied",
+        data: { sessionID: "ses_other", requestID: "per_1", reply: "once" },
+      });
+    });
+    expect(onSessionListEvent).toHaveBeenCalledWith("permission.replied", "ses_other");
+  });
+
   it("event sesi aktif tetap diterapkan, event sesi lain dibuang saat sesi aktif tampil", async () => {
     const onSessionListEvent = vi.fn();
     const { result, rerender } = renderHook(

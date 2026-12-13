@@ -1,5 +1,7 @@
 import { OpenCode } from "@opencode/sdk"
 import { execFileSync } from "node:child_process"
+import { homedir } from "node:os"
+import { parse as parseJsonc, modify as jsoncModify, applyEdits as jsoncApplyEdits } from "jsonc-parser"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { readdir, stat } from "node:fs/promises"
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -134,6 +136,155 @@ function cleanModel(m: any): ModelRef | undefined {
 
 function cleanAgent(a: any): string | undefined {
   return typeof a === "string" && /^[\w\-/]+$/.test(a) ? a : undefined
+}
+
+// Store setting aplikasi Dikstra sendiri (milestone 16, ADR-016): data/settings.json,
+// pola load/save defensif yang sama seperti registry workspace di atas. Fase ini hanya
+// model default global yang disimpan di sini; preferensi tampilan tetap di localStorage
+// klien, dan config OpenCode tidak ditulis dari server kecuali field shell lewat
+// config.update SDK resmi (satu-satunya jalur tulis yang didukung patch SDK).
+const SETTINGS_FILE = join(DATA, "settings.json")
+type AppSettings = { modelDefault: ModelRef | null }
+
+function loadSettings(): AppSettings {
+  try {
+    const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf8"))
+    const cleaned = cleanModel(raw?.modelDefault)
+    // Variant sengaja dibuang: model default global selalu tanpa variant;
+    // thinking level diatur picker per sesi.
+    return { modelDefault: cleaned ? { providerID: cleaned.providerID, id: cleaned.id } : null }
+  } catch {
+    return { modelDefault: null }
+  }
+}
+
+function saveSettings(settings: AppSettings) {
+  try {
+    writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2))
+  } catch {}
+}
+
+/* ---------- writer config global OpenCode (milestone 18, ADR-018) ---------- */
+
+// Cara SDK menaruh model default & disabled model adalah field di config
+// global pengguna (~/.config/opencode/opencode.json(c)) — patch API
+// config.update tidak mendukung keduanya. Writer ini satu-satunya jalur
+// tulis file itu: backup rolling, edit format-preserving via jsonc-parser
+// (komentar & formatting dipertahankan — terbukti di spike atas salinan
+// config asli), parse-verify sebelum tulis, config rusak ditolak mentah.
+const GLOBAL_CONFIG_DIR = process.env.XDG_CONFIG_HOME?.trim()
+  ? join(process.env.XDG_CONFIG_HOME.trim(), "opencode")
+  : join(homedir(), ".config", "opencode")
+
+function globalConfigPath(): string {
+  for (const name of ["opencode.jsonc", "opencode.json"]) {
+    const candidate = join(GLOBAL_CONFIG_DIR, name)
+    if (existsSync(candidate)) return candidate
+  }
+  return join(GLOBAL_CONFIG_DIR, "opencode.json")
+}
+
+function parseGlobalConfig(text: string): any {
+  const errors: unknown[] = []
+  const value: any = parseJsonc(text, errors)
+  if (errors.length > 0) {
+    throw new Error(
+      `config global OpenCode tidak valid (${errors.length} error parse) — tidak ada yang ditulis`,
+    )
+  }
+  return value ?? {}
+}
+
+function readGlobalConfig(): any {
+  const file = globalConfigPath()
+  if (!existsSync(file)) return {}
+  return parseGlobalConfig(readFileSync(file, "utf8"))
+}
+
+function editGlobalConfig(path: string[], value: unknown): any {
+  const file = globalConfigPath()
+  const existed = existsSync(file)
+  const text = existed ? readFileSync(file, "utf8") : "{}\n"
+  parseGlobalConfig(text)
+  const next = jsoncApplyEdits(
+    text,
+    jsoncModify(text, path, value, { formattingOptions: { insertSpaces: true, tabSize: 2 } }),
+  )
+  const parsed = parseGlobalConfig(next)
+  mkdirSync(GLOBAL_CONFIG_DIR, { recursive: true })
+  if (existed) {
+    try {
+      writeFileSync(file + ".dikstra-backup", text)
+    } catch {}
+  }
+  writeFileSync(file, next)
+  return parsed
+}
+
+async function reloadLocationBestEffort() {
+  try {
+    await (opencode as any).location.reload()
+  } catch {}
+}
+
+function modelRefFromConfigValue(v: any): ModelRef | null {
+  if (typeof v === "string") {
+    const slash = v.indexOf("/")
+    if (slash <= 0 || slash === v.length - 1) return null
+    return { providerID: v.slice(0, slash), id: v.slice(slash + 1) }
+  }
+  if (v && typeof v === "object" && typeof v.providerID === "string") {
+    const id = v.model ?? v.id
+    if (typeof id === "string" && id) return { providerID: v.providerID, id }
+  }
+  return null
+}
+
+function rootModelFromGlobalFile(): ModelRef | null {
+  try {
+    return modelRefFromConfigValue(readGlobalConfig()?.model)
+  } catch {
+    return null
+  }
+}
+
+function titleModelFromGlobalFile(): string | null {
+  try {
+    const ref = modelRefFromConfigValue(readGlobalConfig()?.agents?.title?.model)
+    return ref ? `${ref.providerID}/${ref.id}` : null
+  } catch {
+    return null
+  }
+}
+
+// Migrasi satu kali (ADR-018): model default lama dari data/settings.json
+// ditulis ke root `model` config global bila di sana belum ada. Kegagalan
+// migrasi tidak fatal — pickModel() masih menghormati settings.json sesi ini.
+function migrateLegacyModelDefault() {
+  try {
+    if (rootModelFromGlobalFile()) return
+    const legacy = loadSettings().modelDefault
+    if (!legacy) return
+    editGlobalConfig(["model"], `${legacy.providerID}/${legacy.id}`)
+    console.log(
+      `settings: model default lama (${legacy.providerID}/${legacy.id}) dimigrasi ke root model config global; data/settings.json tidak dibaca lagi`,
+    )
+  } catch (err) {
+    console.warn(
+      `settings: migrasi model default ke config global gagal (${err instanceof Error ? err.message : String(err)}) — fallback settings.json tetap dipakai`,
+    )
+  }
+}
+
+async function effectiveDefaultModel(): Promise<ModelRef | null> {
+  try {
+    const out: any = await (opencode as any).model.default({ location: { directory: WORKSPACE } })
+    const d = out?.data ?? null
+    if (d && typeof d.providerID === "string" && typeof (d.id ?? d.model) === "string") {
+      return { providerID: String(d.providerID), id: String(d.id ?? d.model) }
+    }
+  } catch {}
+  return null
 }
 
 // Mode pengiriman pesan saat sesi sedang busy: "steer" disisipkan ke run berjalan
@@ -313,11 +464,13 @@ function variantIds(raw: any): string[] {
 }
 
 async function pickModel(): Promise<ModelRef> {
-  const override = process.env.DIKSTRA_MODEL
-  if (override) {
-    const slash = override.indexOf("/")
-    if (slash > 0) return { providerID: override.slice(0, slash), id: override.slice(slash + 1) }
-  }
+  // Rantai default cara SDK (ADR-018): root `model` config global ->
+  // settings.json lama (hanya bila migrasi startup gagal) -> model pertama
+  // dari config. Env DIKSTRA_MODEL sudah dicabut di milestone 16.
+  const rootModel = rootModelFromGlobalFile()
+  if (rootModel) return rootModel
+  const savedDefault = loadSettings().modelDefault
+  if (savedDefault) return savedDefault
   try {
     const docs = (await opencode.config.get()) as any[]
     for (const doc of docs) {
@@ -331,15 +484,16 @@ async function pickModel(): Promise<ModelRef> {
   } catch (err) {
     throw new Error(
       `Tidak ada model yang bisa dipilih: gagal membaca konfigurasi provider (${err instanceof Error ? err.message : String(err)}). ` +
-        "Isi DIKSTRA_MODEL=provider/model atau konfigurasi provider dan model di ~/.config/opencode/opencode.json."
+        "Pilih model default di menu Pengaturan atau konfigurasi provider dan model di ~/.config/opencode/opencode.json."
     )
   }
   throw new Error(
-    "Tidak ada model terkonfigurasi: DIKSTRA_MODEL kosong/tidak valid (format provider/model) dan config tidak menyediakan provider/model. " +
-      "Isi DIKSTRA_MODEL=provider/model atau konfigurasi provider dan model di ~/.config/opencode/opencode.json (model pertama dari config dipakai otomatis)."
+    "Tidak ada model terkonfigurasi: model default menu kosong dan config tidak menyediakan provider/model. " +
+      "Pilih model default di menu Pengaturan atau konfigurasi provider dan model di ~/.config/opencode/opencode.json (model pertama dari config dipakai otomatis)."
   )
 }
 
+migrateLegacyModelDefault()
 const model = await pickModel()
 console.log(`model: ${model.providerID}/${model.id}`)
 
@@ -438,6 +592,179 @@ async function listAgents() {
     { id: "build", name: "Build" },
     { id: "plan", name: "Plan" },
   ]
+}
+
+/* ---------- Pengaturan fase 1 (milestone 16, ADR-016) ---------- */
+
+async function currentShell(): Promise<string | null> {
+  try {
+    const docs: any = await opencode.config.get()
+    const list: any[] = Array.isArray(docs) ? docs : []
+    const doc = list.find((d) => typeof d?.info?.shell === "string")
+    return typeof doc?.info?.shell === "string" ? doc.info.shell : null
+  } catch {
+    return null
+  }
+}
+
+async function listShellOptions(): Promise<Array<{ path: string; name: string; acceptable: boolean }>> {
+  const out: any = await (opencode as any).config.shells()
+  const list: any[] = Array.isArray(out) ? out : (out?.data ?? [])
+  return list
+    .filter((s) => s && typeof s.path === "string" && s.path)
+    .map((s) => ({
+      path: String(s.path),
+      name: typeof s.name === "string" && s.name ? s.name : String(s.path),
+      acceptable: s.acceptable !== false,
+    }))
+}
+
+async function listConnectedIntegrations(): Promise<Array<{ id: string; name: string; connections: number }>> {
+  const out: any = await (opencode as any).integration.list({ location: { directory: WORKSPACE } })
+  const list: any[] = out?.data ?? out ?? []
+  return list
+    .filter((i: any) => i && Array.isArray(i.connections) && i.connections.length > 0)
+    .map((i: any) => ({
+      id: String(i.id),
+      name: typeof i.name === "string" && i.name ? i.name : String(i.id),
+      connections: i.connections.length,
+    }))
+}
+
+async function listSavedPermissions(): Promise<
+  Array<{ id: string; action: string; resource: string; projectID: string | null; created: number | null }>
+> {
+  const out: any = await (opencode as any).permission.saved.list({})
+  const list: any[] = Array.isArray(out) ? out : (out?.data ?? [])
+  return list
+    .filter((p: any) => p && typeof p.id === "string" && p.id)
+    .map((p: any) => ({
+      id: String(p.id),
+      action: typeof p.action === "string" ? p.action : "?",
+      resource: typeof p.resource === "string" ? p.resource : "?",
+      projectID: typeof p.projectID === "string" ? p.projectID : null,
+      created: Number.isFinite(Number(p.time?.created)) ? Number(p.time.created) : null,
+    }))
+}
+
+function connectionStatus(c: any): { status: string | null; message: string | null } {
+  return {
+    status: typeof c?.status?.status === "string" ? c.status.status : null,
+    message: typeof c?.status?.message === "string" ? c.status.message : null,
+  }
+}
+
+// Halaman Providers (milestone 18, ADR-018): connection per integration dari
+// integration.list, digabung flag aktif dari credential.list. Secret TIDAK
+// pernah diteruskan — hanya metadata connection (id/label/method/status).
+async function listConnectedProviders() {
+  const [intsOut, credsOut] = await Promise.all([
+    (opencode as any).integration.list({ location: { directory: WORKSPACE } }),
+    (opencode as any).credential.list().catch(() => []),
+  ])
+  const creds: any[] = Array.isArray(credsOut) ? credsOut : (credsOut?.data ?? [])
+  const activeById = new Map<string, boolean>()
+  for (const c of creds) {
+    if (c && typeof c.id === "string") activeById.set(String(c.id), c.active === true)
+  }
+  const ints: any[] = intsOut?.data ?? intsOut ?? []
+  return ints
+    .filter((i: any) => i && Array.isArray(i.connections) && i.connections.length > 0)
+    .map((i: any) => ({
+      id: String(i.id),
+      name: typeof i.name === "string" && i.name ? i.name : String(i.id),
+      connections: i.connections.map((c: any) =>
+        c?.type === "env"
+          ? { type: "env" as const, name: String(c.name ?? ""), ...connectionStatus(c) }
+          : {
+              type: "credential" as const,
+              id: String(c?.id ?? ""),
+              label: typeof c?.label === "string" ? c.label : "",
+              method: String(c?.method ?? ""),
+              active: activeById.get(String(c?.id)) ?? false,
+              ...connectionStatus(c),
+            },
+      ),
+    }))
+}
+
+// Subset "popular" mengikuti screenshot desktop (kurasi desktop tidak ada di
+// SDK); pencarian teks menyasar seluruh katalog integration yang belum terhubung.
+const POPULAR_PROVIDER_IDS = ["anthropic", "openai", "github-copilot", "google", "claude-agent"]
+
+async function listProviderCatalog(q: string) {
+  const out: any = await (opencode as any).integration.list({ location: { directory: WORKSPACE } })
+  const ints: any[] = out?.data ?? out ?? []
+  const available = ints
+    .filter((i: any) => i && Array.isArray(i.connections) && i.connections.length === 0)
+    .map((i: any) => ({
+      id: String(i.id),
+      name: typeof i.name === "string" && i.name ? i.name : String(i.id),
+      methods: (Array.isArray(i.methods) ? i.methods : []).map((m: any) => ({
+        type: String(m?.type ?? ""),
+        ...(typeof m?.id === "string" ? { id: m.id } : {}),
+        ...(typeof m?.label === "string" ? { label: m.label } : {}),
+        ...(m?.form ? { form: m.form } : {}),
+      })),
+    }))
+  const query = q.trim().toLowerCase()
+  if (!query) return available.filter((i: any) => POPULAR_PROVIDER_IDS.includes(i.id))
+  return available
+    .filter((i: any) => i.id.toLowerCase().includes(query) || i.name.toLowerCase().includes(query))
+    .slice(0, 30)
+}
+
+// Halaman Models (milestone 18): model.list SDK apa adanya per location,
+// nama provider dari provider.list, default efektif SDK, dan title model
+// dari file config global (sumber kebenaran yang baru saja ditulis patch).
+async function listSettingsModels() {
+  const [modelsOut, providersOut] = await Promise.all([
+    (opencode as any).model.list({ location: { directory: WORKSPACE } }),
+    (opencode as any).provider.list({ location: { directory: WORKSPACE } }).catch(() => null),
+  ])
+  const models: any[] = modelsOut?.data ?? modelsOut ?? []
+  const providers: any[] = providersOut?.data ?? []
+  const mapped = models.map((m: any) => ({
+    id: String(m.id),
+    providerID: String(m.providerID),
+    name: typeof m.name === "string" && m.name ? m.name : String(m.id),
+    enabled: m.enabled === true,
+    status: typeof m.status === "string" ? m.status : null,
+    family: typeof m.family === "string" ? m.family : null,
+    type: typeof m.type === "string" ? m.type : null,
+    variants: variantIds(m.variants),
+  }))
+  // Model disabled:true hilang dari model.list SDK; tanpa ini UI tidak bisa
+  // menghidupkannya kembali. Tambahkan baris enabled=false dari config file
+  // agar toggle tetap terlihat dan bisa dibalik (perilaku halaman Models desktop).
+  try {
+    const cfgProviders = readGlobalConfig()?.providers ?? {}
+    const known = new Set(mapped.map((m) => `${m.providerID}/${m.id}`))
+    for (const [providerID, provider] of Object.entries<any>(cfgProviders)) {
+      for (const [modelID, modelCfg] of Object.entries<any>(provider?.models ?? {})) {
+        if (modelCfg?.disabled !== true || known.has(`${providerID}/${modelID}`)) continue
+        mapped.push({
+          id: String(modelID),
+          providerID: String(providerID),
+          name: typeof modelCfg?.name === "string" && modelCfg.name ? modelCfg.name : String(modelID),
+          enabled: false,
+          status: null,
+          family: null,
+          type: null,
+          variants: [],
+        })
+      }
+    }
+  } catch {}
+  return {
+    models: mapped,
+    providers: providers.map((p: any) => ({
+      id: String(p.id),
+      name: typeof p.name === "string" && p.name ? p.name : String(p.id),
+    })),
+    defaultModel: await effectiveDefaultModel(),
+    titleModel: titleModelFromGlobalFile(),
+  }
 }
 
 const ASK_SHELL = process.env.DIKSTRA_ASK_SHELL === "1"
@@ -633,7 +960,10 @@ const server = Bun.serve({
           directory = ws.path
         }
         const agent = cleanAgent(body.agent)
-        const modelRef = cleanModel(body.model) ?? model
+        // Default berjenjang cara SDK (ADR-018): pilihan eksplisit klien ->
+        // root `model` config global (dibaca dari file saat sesi dibuat) ->
+        // model hasil pickModel() startup sebagai fallback terakhir.
+        const modelRef = cleanModel(body.model) ?? rootModelFromGlobalFile() ?? model
         const session = await opencode.sessions.create({
           location: { directory },
           agent,
@@ -854,6 +1184,264 @@ const server = Bun.serve({
         if (!body.sessionID || !modelRef) return json({ error: "sessionID dan model wajib" }, 422)
         await opencode.sessions.switchModel({ sessionID: body.sessionID, model: modelRef })
         return json({ ok: true, model: modelRef })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings" && req.method === "GET") {
+      // Izin shell (`askShellEnabled`) hanya status: saklarnya milik env server
+      // (DIKSTRA_ASK_SHELL, ADR-007), tidak ada jalur melonggarkannya dari klien.
+      // Model default sekarang root `model` config global (ADR-018).
+      return json({ modelDefault: rootModelFromGlobalFile(), askShellEnabled: ASK_SHELL })
+    }
+
+    if (url.pathname === "/api/settings/model" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { model?: unknown }
+        if (body.model === null) {
+          editGlobalConfig(["model"], undefined)
+          await reloadLocationBestEffort()
+          return json({ ok: true, modelDefault: null })
+        }
+        const modelRef = cleanModel(body.model)
+        if (!modelRef) return json({ error: "model tidak valid" }, 422)
+        const catalog = await listModels()
+        const exists = catalog.some(
+          (p) => p.providerID === modelRef.providerID && p.models.some((m) => m.id === modelRef.id),
+        )
+        if (!exists) {
+          return json({ error: `model tidak ada di katalog server: ${modelRef.providerID}/${modelRef.id}` }, 422)
+        }
+        const modelDefault = { providerID: modelRef.providerID, id: modelRef.id }
+        editGlobalConfig(["model"], `${modelDefault.providerID}/${modelDefault.id}`)
+        await reloadLocationBestEffort()
+        return json({ ok: true, modelDefault })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/integrations" && req.method === "GET") {
+      try {
+        return json(await listConnectedIntegrations())
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/usage-limits" && req.method === "GET") {
+      // Best-effort: grup experimental SDK; tidak tersedia untuk kebanyakan provider.
+      try {
+        const out: any = await (opencode as any).experimental.usage.limits({
+          location: { directory: WORKSPACE },
+        })
+        // Envelope SDK berbentuk { location, data } dan data boleh null
+        // (provider tidak menyediakan limits) — null ?? out akan salah
+        // mengembalikan seluruh envelope, jadi cek undefined secara eksplisit.
+        const limits = out && typeof out === "object" && "data" in out ? out.data : (out ?? null)
+        return json({ limits: limits ?? null })
+      } catch {
+        return json({ limits: null })
+      }
+    }
+
+    if (url.pathname === "/api/settings/server-info" && req.method === "GET") {
+      try {
+        const info: any = await (opencode as any).server.info()
+        return json({
+          version: typeof info?.version === "string" ? info.version : null,
+          hostname: typeof info?.hostname === "string" ? info.hostname : null,
+        })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/shells" && req.method === "GET") {
+      try {
+        return json({ shells: await listShellOptions(), current: await currentShell() })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/shell" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { shell?: unknown }
+        if (body.shell !== null && typeof body.shell !== "string") {
+          return json({ error: "shell harus string path atau null" }, 422)
+        }
+        const value = body.shell as string | null
+        if (value !== null) {
+          const options = await listShellOptions()
+          if (options.length > 0 && !options.some((s) => s.path === value)) {
+            return json({ error: "shell tidak ada di daftar shell server: " + value }, 422)
+          }
+        }
+        // config.update adalah jalur tulis resmi SDK (PATCH experimental/config);
+        // spike Task 1 memverifikasi bentuk patch ini diterima server embedded.
+        await (opencode as any).config.update({ shell: value })
+        return json({ ok: true, shell: value })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/permissions/saved" && req.method === "GET") {
+      try {
+        return json(await listSavedPermissions())
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/permissions/saved/remove" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { id?: unknown }
+        if (typeof body.id !== "string" || !body.id) return json({ error: "id izin tersimpan wajib" }, 422)
+        await (opencode as any).permission.saved.remove({ id: body.id })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/reload" && req.method === "POST") {
+      try {
+        await (opencode as any).location.reload()
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/providers" && req.method === "GET") {
+      try {
+        return json({ connected: await listConnectedProviders() })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/providers/catalog" && req.method === "GET") {
+      try {
+        return json({ providers: await listProviderCatalog(url.searchParams.get("q") ?? "") })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/providers/connect-key" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { integrationID?: unknown; key?: unknown; answer?: unknown }
+        if (typeof body.integrationID !== "string" || !body.integrationID) {
+          return json({ error: "integrationID wajib" }, 422)
+        }
+        if (typeof body.key !== "string" || !body.key) return json({ error: "API key wajib" }, 422)
+        const answer =
+          body.answer && typeof body.answer === "object" && !Array.isArray(body.answer)
+            ? (body.answer as Record<string, unknown>)
+            : undefined
+        await (opencode as any).integration.connect.key({
+          integrationID: body.integrationID,
+          location: { directory: WORKSPACE },
+          key: body.key,
+          ...(answer && Object.keys(answer).length > 0 ? { answer } : {}),
+        })
+        await reloadLocationBestEffort()
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/providers/credential-activate" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { credentialID?: unknown }
+        if (typeof body.credentialID !== "string" || !body.credentialID) {
+          return json({ error: "credentialID wajib" }, 422)
+        }
+        await (opencode as any).credential.activate({ credentialID: body.credentialID })
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/providers/credential-remove" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { credentialID?: unknown }
+        if (typeof body.credentialID !== "string" || !body.credentialID) {
+          return json({ error: "credentialID wajib" }, 422)
+        }
+        await (opencode as any).credential.remove({ credentialID: body.credentialID })
+        await reloadLocationBestEffort()
+        return json({ ok: true })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/models" && req.method === "GET") {
+      try {
+        return json(await listSettingsModels())
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/title-model" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { model?: unknown }
+        if (body.model !== null && typeof body.model !== "string") {
+          return json({ error: "model harus string provider/model atau null" }, 422)
+        }
+        const value = body.model as string | null
+        if (value !== null && !modelRefFromConfigValue(value)) {
+          return json({ error: "format model tidak valid (provider/model)" }, 422)
+        }
+        // Jalur resmi SDK: patch agents.title.model (satu dari 3 field patch API).
+        await (opencode as any).config.update({ agents: { title: { model: value } } })
+        await reloadLocationBestEffort()
+        return json({ ok: true, titleModel: titleModelFromGlobalFile() })
+      } catch (err) {
+        return fail(err)
+      }
+    }
+
+    if (url.pathname === "/api/settings/model-disabled" && req.method === "POST") {
+      try {
+        const body = (await readJson(req)) as { providerID?: unknown; modelID?: unknown; disabled?: unknown }
+        if (typeof body.providerID !== "string" || !body.providerID || /[\s/]/.test(body.providerID)) {
+          return json({ error: "providerID tidak valid" }, 422)
+        }
+        if (typeof body.modelID !== "string" || !body.modelID) {
+          return json({ error: "modelID wajib" }, 422)
+        }
+        if (typeof body.disabled !== "boolean") return json({ error: "disabled harus boolean" }, 422)
+        editGlobalConfig(
+          ["providers", body.providerID, "models", body.modelID, "disabled"],
+          body.disabled ? true : undefined,
+        )
+        await reloadLocationBestEffort()
+        // Reload katalog SDK bersifat async (terverifikasi: list sesaat setelah
+        // edit masih menampilkan state lama). Tunggu sampai model.list
+        // konsisten dengan edit ini agar UI tidak kedip balik ke state lama.
+        for (let attempt = 0; attempt < 50; attempt++) {
+          const fresh = await listSettingsModels().catch(() => null)
+          if (!fresh) {
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            continue
+          }
+          const m = fresh.models.find(
+            (x: any) => x.providerID === body.providerID && x.id === body.modelID,
+          )
+          const settled = body.disabled ? !m || m.enabled !== true : !!m && m.enabled === true
+          if (settled) break
+          await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+        return json({ ok: true, providerID: body.providerID, modelID: body.modelID, disabled: body.disabled })
       } catch (err) {
         return fail(err)
       }

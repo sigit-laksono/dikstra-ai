@@ -25,6 +25,7 @@ import {
   SideNavItem,
   SideNavSection,
 } from "@astryxdesign/core/SideNav";
+import { Spinner } from "@astryxdesign/core/Spinner";
 import { HStack, Stack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
@@ -32,11 +33,14 @@ import { Theme, defineTheme } from "@astryxdesign/core/theme";
 import { neutralTheme } from "@astryxdesign/theme-neutral/built";
 import { TopNav } from "@astryxdesign/core/TopNav";
 import Composer from "./Composer.tsx";
+import SettingsPage from "./SettingsPage.tsx";
 import { ThreadView, useThread } from "./Thread.tsx";
 import {
   addWorkspace,
   deleteSession,
   fetchDiff,
+  fetchPermissions,
+  fetchSessionActive,
   fetchSessions,
   fetchWorkspaces,
   pickWorkspaceFolder,
@@ -48,6 +52,7 @@ import {
   ArchiveIcon,
   DiffIcon,
   FolderIcon,
+  GearIcon,
   MoonIcon,
   PanelLeftIcon,
   PlusIcon,
@@ -61,6 +66,8 @@ import {
 const LS_SESSION = "dikstra.session";
 const LS_WORKSPACE = "dikstra.workspace";
 const LS_SIDEBAR_HIDDEN = "dikstra.sidebar-hidden";
+const LS_THINKING = "dikstra.thinking";
+const LS_MARKDOWN = "dikstra.markdown";
 
 // Heading sidebar diperbesar khusus di subtree ini: token text-large
 // bawaan (17px) terasa kecil di samping logo. Nested Theme menimpa
@@ -164,6 +171,8 @@ function SessionNavItem({
   isArchived,
   isSelected,
   isBusy,
+  isRunning,
+  hasPendingPermission,
   onOpen,
   onToggleArchived,
   onRequestDelete,
@@ -172,6 +181,8 @@ function SessionNavItem({
   isArchived: boolean;
   isSelected: boolean;
   isBusy: boolean;
+  isRunning: boolean;
+  hasPendingPermission: boolean;
   onOpen: (session: SessionSummary) => void;
   onToggleArchived: (session: SessionSummary, archived: boolean) => void;
   onRequestDelete: (session: SessionSummary) => void;
@@ -189,9 +200,13 @@ function SessionNavItem({
         isSelected={isSelected}
         onClick={() => onOpen(session)}
         endContent={
-          <Text type="supporting" color="secondary">
-            {isArchived ? "diarsipkan" : relativeTime(session.updated)}
-          </Text>
+          <HStack gap={1} vAlign="center">
+            {isRunning ? <Spinner size="sm" aria-label="Sedang berjalan" /> : null}
+            {hasPendingPermission ? <Badge label="izin" variant="warning" /> : null}
+            <Text type="supporting" color="secondary">
+              {isArchived ? "diarsipkan" : relativeTime(session.updated)}
+            </Text>
+          </HStack>
         }
         actions={
           <span {...getContentRevealProps()}>
@@ -304,6 +319,15 @@ export default function App({
   const [isRemovingWs, setIsRemovingWs] = useState(false);
   const [composerBusy, setComposerBusy] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
+  // Halaman Pengaturan penuh ala Preferences (milestone 17, ADR-017)
+  // menggantikan shell utama saat dibuka. Preferensi tampilan thread
+  // (milestone 16) tetap dibaca dari localStorage dan diterapkan ke
+  // ThreadView; permukaan pengaturnya menyusul di halamannya sendiri.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showThinking] = useState(() => localStorage.getItem(LS_THINKING) !== "0");
+  const [markdownMode] = useState<"rendered" | "source">(() =>
+    localStorage.getItem(LS_MARKDOWN) === "source" ? "source" : "rendered",
+  );
   // Sidebar di layar lebar bisa disembunyikan penuh; pilihan terakhir
   // dipulihkan dari localStorage. Di bawah breakpoint md AppShell,
   // sidebar selalu tampil sebagai isi drawer mobile.
@@ -347,12 +371,82 @@ export default function App({
   const composerInputRef = useRef<ChatComposerInputHandle | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const sessionsRef = useRef(sessions);
+  const archivedSessionsRef = useRef(archivedSessions);
+  useEffect(() => {
+    sessionsRef.current = sessions;
+    archivedSessionsRef.current = archivedSessions;
+  }, [sessions, archivedSessions]);
 
   const [wsFormOpen, setWsFormOpen] = useState(false);
   const [wsPath, setWsPath] = useState("");
   const [wsError, setWsError] = useState<string | null>(null);
   const [wsNote, setWsNote] = useState<string | null>(null);
   const [wsBusy, setWsBusy] = useState<"add" | "pick" | null>(null);
+
+  // Indikator per sesi di sidebar (milestone 13): sesi yang agent-nya sedang
+  // berjalan (spinner di belakang nama) dan sesi background yang menunggu
+  // permission (badge "izin"). Diisi dari event stream sesi lain, busy sesi
+  // aktif, dan pemulihan server pada muat awal/reconnect/ganti sesi.
+  const [runningSessionIds, setRunningSessionIds] = useState<ReadonlySet<string>>(new Set());
+  const [pendingPermissionSessionIds, setPendingPermissionSessionIds] =
+    useState<ReadonlySet<string>>(new Set());
+
+  const markSessionRunning = useCallback((sessionID: string, running: boolean) => {
+    setRunningSessionIds((prev) => {
+      if (prev.has(sessionID) === running) return prev;
+      const next = new Set(prev);
+      if (running) next.add(sessionID);
+      else next.delete(sessionID);
+      return next;
+    });
+  }, []);
+  const markSessionPendingPermission = useCallback((sessionID: string, pending: boolean) => {
+    setPendingPermissionSessionIds((prev) => {
+      if (prev.has(sessionID) === pending) return prev;
+      const next = new Set(prev);
+      if (pending) next.add(sessionID);
+      else next.delete(sessionID);
+      return next;
+    });
+  }, []);
+
+  // Pulihkan indikator yang hilang saat reload/reconnect dari server: status
+  // aktif + permission pending per sesi. Kegagalan satu sesi tidak
+  // menggagalkan yang lain dan tidak memunculkan banner — indikator adalah
+  // turunan best-effort dari event stream, jalur utamanya tetap event.
+  const refreshSessionIndicators = useCallback(
+    async (sessionIDs: string[]) => {
+      const unique = [...new Set(sessionIDs)];
+      const results = await Promise.allSettled(
+        unique.map(async (sessionID) => {
+          const [activeRes, permRes] = await Promise.allSettled([
+            fetchSessionActive(sessionID),
+            fetchPermissions(sessionID),
+          ]);
+          return {
+            sessionID,
+            active: activeRes.status === "fulfilled" ? activeRes.value : null,
+            pending:
+              permRes.status === "fulfilled" ? permRes.value.length > 0 : null,
+          };
+        }),
+      );
+      for (const r of results) {
+        if (r.status !== "fulfilled") continue;
+        if (r.value.active !== null) markSessionRunning(r.value.sessionID, r.value.active);
+        if (r.value.pending !== null) {
+          // Permission sesi yang sedang tampil ditangani kartu approval di
+          // thread-nya; badge sidebar hanya untuk sesi background.
+          markSessionPendingPermission(
+            r.value.sessionID,
+            r.value.pending && r.value.sessionID !== activeSessionIdRef.current,
+          );
+        }
+      }
+    },
+    [markSessionPendingPermission, markSessionRunning],
+  );
 
   const reloadSessionsInFlightRef = useRef<Promise<{
     active: SessionSummary[];
@@ -398,6 +492,10 @@ export default function App({
         setWorkspaces(wsList);
         setSessions(active);
         setArchivedSessions(archived);
+        void refreshSessionIndicators([
+          ...active.map((s) => s.id),
+          ...archived.map((s) => s.id),
+        ]);
 
         const defaultWs = wsList.find((w) => w.isDefault) ?? wsList[0] ?? null;
         const savedWsPath = localStorage.getItem(LS_WORKSPACE);
@@ -439,7 +537,7 @@ export default function App({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshSessionIndicators]);
 
   const defaultWorkspace =
     workspaces.find((w) => w.isDefault) ?? workspaces[0] ?? null;
@@ -556,8 +654,42 @@ export default function App({
 
   // Event SSE yang mengubah daftar sesi (dibagikan thread hook): refresh daftar,
   // dan bila sesi aktif yang diarsipkan/dihapus dari tempat lain, balik ke chat baru.
+  // Milestone 13: event yang sama juga menyinkronkan indikator sidebar per sesi
+  // (berjalan / menunggu izin); event indikator murni tidak memicu muat ulang daftar.
   const handleSessionListEvent = useCallback(
-    (type: string, sid: string | null) => {
+    (type: string, sid: string | null, statusType?: string) => {
+      if (sid) {
+        if (
+          type === "session.execution.started" ||
+          type === "session.retry.scheduled" ||
+          (type === "session.status" && (statusType === "busy" || statusType === "retry"))
+        ) {
+          markSessionRunning(sid, true);
+        } else if (
+          type === "session.execution.succeeded" ||
+          type === "session.execution.failed" ||
+          type === "session.execution.interrupted" ||
+          type === "session.idle" ||
+          (type === "session.status" && statusType === "idle")
+        ) {
+          markSessionRunning(sid, false);
+        } else if (type === "permission.asked") {
+          markSessionPendingPermission(sid, true);
+        } else if (type === "permission.replied") {
+          markSessionPendingPermission(sid, false);
+        } else if (type === "session.deleted") {
+          markSessionRunning(sid, false);
+          markSessionPendingPermission(sid, false);
+        }
+      }
+      if (
+        type === "permission.asked" ||
+        type === "permission.replied" ||
+        type === "session.status" ||
+        type === "session.retry.scheduled"
+      ) {
+        return;
+      }
       if (
         sid &&
         sid === activeSessionIdRef.current &&
@@ -572,12 +704,49 @@ export default function App({
         });
       });
     },
-    [reloadSessions],
+    [markSessionPendingPermission, markSessionRunning, reloadSessions],
   );
+
+  // Busy sesi aktif tercermin juga sebagai indikator sidebarnya (milestone 13).
+  const handleBusyChange = useCallback(
+    (busy: boolean) => {
+      setComposerBusy(busy);
+      const sid = activeSessionIdRef.current;
+      if (sid) markSessionRunning(sid, busy);
+    },
+    [markSessionRunning],
+  );
+
+  // Reconnect SSE: event yang terlewat selama putus dipulihkan dari server.
+  const handleReconnect = useCallback(() => {
+    void refreshSessionIndicators([
+      ...sessionsRef.current.map((s) => s.id),
+      ...archivedSessionsRef.current.map((s) => s.id),
+    ]);
+  }, [refreshSessionIndicators]);
+
+  // Ganti sesi: sinkronkan indikator berjalan sesi tujuan dari server.
+  // Badge izin sesi tujuan tidak perlu dibersihkan di sini: pemanggil
+  // SessionNavItem menurunkannya sebagai tidak tampil selama sesi itu yang
+  // aktif (kartu approvalnya terlihat di thread), dan ia muncul lagi bila
+  // user berpindah pergi sebelum menjawab.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let cancelled = false;
+    void fetchSessionActive(activeSessionId)
+      .then((active) => {
+        if (!cancelled) markSessionRunning(activeSessionId, active);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, markSessionRunning]);
 
   // Satu-satunya langganan SSE per app hidup di hook ini (thread + status busy).
   const thread = useThread(activeSessionId, {
-    onBusyChange: setComposerBusy,
+    onBusyChange: handleBusyChange,
+    onReconnect: handleReconnect,
     onSessionListEvent: handleSessionListEvent,
     onBanner: (message, status) => setBanner({ status, message }),
     onStagePrompt: (text) => pushDraftCommand("setIfEmpty", text),
@@ -962,6 +1131,13 @@ export default function App({
     />
   );
 
+  // Halaman Pengaturan penuh (milestone 17): menggantikan shell utama,
+  // bukan panel di atasnya. State sesi/thread di bawah tetap hidup dan
+  // pulih apa adanya saat kembali.
+  if (settingsOpen) {
+    return <SettingsPage onBack={() => setSettingsOpen(false)} />;
+  }
+
   return (
     <>
       <AppShell
@@ -1165,19 +1341,26 @@ export default function App({
               </VStack>
             }
             footer={
-              archivedSessions.length > 0 ? (
-                <Button
-                  label={
-                    showArchived
-                      ? "Sembunyikan arsip"
-                      : `Arsip (${archivedSessions.length})`
-                  }
-                  variant="ghost"
-                  size="sm"
-                  width="100%"
-                  onClick={() => setShowArchived((show) => !show)}
+              <VStack gap={1}>
+                {archivedSessions.length > 0 ? (
+                  <Button
+                    label={
+                      showArchived
+                        ? "Sembunyikan arsip"
+                        : `Arsip (${archivedSessions.length})`
+                    }
+                    variant="ghost"
+                    size="sm"
+                    width="100%"
+                    onClick={() => setShowArchived((show) => !show)}
+                  />
+                ) : null}
+                <SideNavItem
+                  label="Setting"
+                  icon={GearIcon}
+                  onClick={() => setSettingsOpen(true)}
                 />
-              ) : undefined
+              </VStack>
             }
           >
             {groups.length === 0 && (
@@ -1210,6 +1393,11 @@ export default function App({
                         isArchived={false}
                         isSelected={session.id === activeSessionId}
                         isBusy={busySessionId === session.id}
+                        isRunning={runningSessionIds.has(session.id)}
+                        hasPendingPermission={
+                          pendingPermissionSessionIds.has(session.id) &&
+                          session.id !== activeSessionId
+                        }
                         onOpen={openSession}
                         onToggleArchived={(s, archived) => {
                           void toggleSessionArchived(s, archived);
@@ -1231,6 +1419,11 @@ export default function App({
                       isArchived
                       isSelected={session.id === activeSessionId}
                       isBusy={busySessionId === session.id}
+                      isRunning={runningSessionIds.has(session.id)}
+                      hasPendingPermission={
+                        pendingPermissionSessionIds.has(session.id) &&
+                        session.id !== activeSessionId
+                      }
                       onOpen={openSession}
                       onToggleArchived={(s, archived) => {
                         void toggleSessionArchived(s, archived);
@@ -1264,6 +1457,8 @@ export default function App({
                     thread={thread}
                     streamScroll={streamScroll}
                     onFocusComposer={() => composerInputRef.current?.focus()}
+                    showThinking={showThinking}
+                    markdownMode={markdownMode}
                   />
                 </VStack>
               ) : (

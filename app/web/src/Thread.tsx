@@ -381,7 +381,9 @@ export type ThreadBannerStatus = "success" | "warning" | "error";
 
 type ThreadCallbacks = {
   onBusyChange?: (busy: boolean) => void;
-  onSessionListEvent?: (type: string, sessionID: string | null) => void;
+  onSessionListEvent?: (type: string, sessionID: string | null, statusType?: string) => void;
+  /** SSE tersambung lagi sesudah putus: App memulihkan indikator per sesi (milestone 13). */
+  onReconnect?: () => void;
   /** Revert staged berubah (stage/commit/clear, lokal maupun event): muat ulang daftar sesi + diff. */
   onRevertChanged?: () => void;
   /** Pesan banner (App) untuk hasil aksi revert/inbox yang gagal atau selesai. */
@@ -1107,13 +1109,26 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         // Event sesi lain tidak boleh menyentuh state sesi aktif — termasuk
         // saat belum ada sesi aktif (layar "Chat baru"). Khusus event
         // eksekusi diteruskan ke App untuk daftar sesi (tanpa menyentuh
-        // busy/blok sesi aktif); sisanya dibuang.
-        if (
+        // busy/blok sesi aktif); sisanya dibuang. Milestone 13: permission
+        // dan status sesi lain ikut diteruskan agar App bisa menandai sesi
+        // background yang sedang berjalan / menunggu izin di sidebar —
+        // tetap tanpa menyentuh blok/busy sesi aktif.
+        if (type === "session.status") {
+          const st = (data.status as { type?: unknown } | undefined)?.type;
+          callbacksRef.current.onSessionListEvent?.(
+            type,
+            sid,
+            typeof st === "string" ? st : undefined,
+          );
+        } else if (
           type === "session.execution.started" ||
           type === "session.execution.succeeded" ||
           type === "session.execution.failed" ||
           type === "session.execution.interrupted" ||
-          type === "session.idle"
+          type === "session.idle" ||
+          type === "session.retry.scheduled" ||
+          type === "permission.asked" ||
+          type === "permission.replied"
         ) {
           callbacksRef.current.onSessionListEvent?.(type, sid);
         }
@@ -1254,6 +1269,7 @@ export function useThread(sessionID: string | null, callbacks: ThreadCallbacks) 
         wasDisconnectedRef.current = false;
         const cur = sessionRef.current;
         if (cur) void reloadHistoryRef.current(cur);
+        callbacksRef.current.onReconnect?.();
       }
     };
     es.onerror = () => {
@@ -1662,24 +1678,47 @@ const UserBlockView = memo(function UserBlockView({
   );
 });
 
-const TextBlockView = memo(function TextBlockView({ entry }: { entry: Extract<ThreadEntry, { kind: "text" }> }) {
+const TextBlockView = memo(function TextBlockView({
+  entry,
+  markdownMode = "rendered",
+}: {
+  entry: Extract<ThreadEntry, { kind: "text" }>;
+  markdownMode?: "rendered" | "source";
+}) {
   if (!entry.text && !entry.streaming) return null;
   return (
     <ChatMessage sender="assistant">
       <ChatMessageBubble variant="ghost">
         {entry.text ? (
-          <Markdown density="compact" isStreaming={entry.streaming}>
-            {entry.text}
-          </Markdown>
+          markdownMode === "source" ? (
+            <CodeBlock
+              code={entry.text}
+              language="plaintext"
+              size="sm"
+              hasCopyButton={false}
+              hasLanguageLabel={false}
+              isWrapped
+            />
+          ) : (
+            <Markdown density="compact" isStreaming={entry.streaming}>
+              {entry.text}
+            </Markdown>
+          )
         ) : null}
       </ChatMessageBubble>
     </ChatMessage>
   );
 });
 
-function ReasoningBlockView({ entry }: { entry: Extract<ThreadEntry, { kind: "reasoning" }> }) {
+function ReasoningBlockView({
+  entry,
+  showThinking = true,
+}: {
+  entry: Extract<ThreadEntry, { kind: "reasoning" }>;
+  showThinking?: boolean;
+}) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const isOpen = userOpen ?? entry.streaming;
+  const isOpen = userOpen ?? (showThinking ? entry.streaming : false);
   const dur = fmtDuration(
     entry.endedAt !== null && entry.startedAt !== null ? entry.endedAt - entry.startedAt : null,
   );
@@ -1858,11 +1897,17 @@ export function ThreadView({
   thread,
   streamScroll,
   onFocusComposer,
+  showThinking = true,
+  markdownMode = "rendered",
 }: {
   sessionID: string | null;
   thread: ThreadApi;
   streamScroll: UseChatStreamScrollReturn;
   onFocusComposer?: () => void;
+  /** Preferensi Pengaturan (milestone 16): reasoning terbuka otomatis saat streaming. Blok tetap bisa dibuka manual. */
+  showThinking?: boolean;
+  /** Preferensi Pengaturan (milestone 16): teks assistant dirender sebagai markdown atau ditampilkan mentah. */
+  markdownMode?: "rendered" | "source";
 }) {
   const listElementRef = useRef<HTMLDivElement | null>(null);
   const scrollIfLockedRef = useRef(streamScroll.scrollIfLocked);
@@ -1957,9 +2002,9 @@ export function ThreadView({
               onStageRevert={thread.stageRevert}
             />
           ) : row.entry.kind === "text" ? (
-            <TextBlockView key={row.entry.key} entry={row.entry} />
+            <TextBlockView key={row.entry.key} entry={row.entry} markdownMode={markdownMode} />
           ) : row.entry.kind === "reasoning" ? (
-            <ReasoningBlockView key={row.entry.key} entry={row.entry} />
+            <ReasoningBlockView key={row.entry.key} entry={row.entry} showThinking={showThinking} />
           ) : row.entry.kind === "permission" ? (
             <PermissionCardView
               key={row.entry.key}

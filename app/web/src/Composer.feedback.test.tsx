@@ -100,11 +100,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderComposer(isBusy: boolean) {
+function renderComposer(isBusy: boolean, sessionID: string | null = "ses_1") {
   return render(
     <Theme theme={themes[defaultThemeSlug]} mode="light">
       <Composer
-        sessionID="ses_1"
+        sessionID={sessionID}
         sessionAgent={null}
         sessionModel={null}
         workspaces={[]}
@@ -129,24 +129,40 @@ describe("feedback gagal composer (milestone 10 task 4)", () => {
     expect(await screen.findByText(/Gagal menghentikan run: server mati/)).toBeTruthy();
   });
 
-  it("ganti agent yang gagal me-revert pilihan picker + localStorage", async () => {
+  it("ganti agent yang gagal me-revert pilihan picker (milestone 15: label mode)", async () => {
     mocks.setSessionAgent.mockRejectedValue(new Error("server mati"));
     renderComposer(false);
 
-    const trigger = await screen.findByRole("combobox", { name: /mode agent/i });
-    await waitFor(() => expect(trigger.textContent).toContain("Build"));
+    const trigger = await screen.findByRole("combobox", { name: /^mode$/i });
+    await waitFor(() => expect(trigger.textContent).toContain("Read Only"));
     fireEvent.click(trigger);
-    const plan = await screen.findByRole("option", { name: /plan/i });
-    fireEvent.click(plan);
+    const full = await screen.findByRole("option", { name: /full access/i });
+    fireEvent.click(full);
 
-    expect(mocks.setSessionAgent).toHaveBeenCalledWith("ses_1", "plan");
+    expect(mocks.setSessionAgent).toHaveBeenCalledWith("ses_1", "build");
     expect(await screen.findByText(/Gagal mengganti mode agent: server mati/)).toBeTruthy();
     await waitFor(() => {
-      const back = screen.getByRole("combobox", { name: /mode agent/i });
-      expect(back.textContent).toContain("Build");
-      expect(back.textContent).not.toContain("Plan");
+      const back = screen.getByRole("combobox", { name: /^mode$/i });
+      expect(back.textContent).toContain("Read Only");
+      expect(back.textContent).not.toContain("Full Access");
     });
-    expect(localStorage.getItem("dikstra.agent")).toBe("build");
+    // Pilihan agent tidak lagi persisten di localStorage (ADR-015).
+    expect(localStorage.getItem("dikstra.agent")).toBeNull();
+  });
+
+  it("sesi baru default ke Read Only (milestone 15)", async () => {
+    renderComposer(false, null);
+
+    const trigger = await screen.findByRole("combobox", { name: /^mode$/i });
+    await waitFor(() => expect(trigger.textContent).toContain("Read Only"));
+    expect(trigger.textContent).not.toContain("Full Access");
+
+    fireEvent.click(trigger);
+    const options = await screen.findAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual([
+      expect.stringContaining("Read Only"),
+      expect.stringContaining("Full Access"),
+    ]);
   });
 
   it("ganti model yang gagal me-revert pilihan picker + localStorage", async () => {

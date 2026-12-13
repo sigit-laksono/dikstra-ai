@@ -368,3 +368,164 @@ export function replyPermission(
 ): Promise<unknown> {
   return postJson("/api/permission", { sessionID, requestID, decision });
 }
+
+/* ---------- pengaturan (milestone 16, ADR-016) ---------- */
+
+export type AppSettings = { modelDefault: ModelRef | null; askShellEnabled: boolean };
+
+export type ConnectedIntegration = { id: string; name: string; connections: number };
+
+export type SavedPermission = {
+  id: string;
+  action: string;
+  resource: string;
+  projectID: string | null;
+  created: number | null;
+};
+
+export type ShellOption = { path: string; name: string; acceptable: boolean };
+
+export type DikstraServerInfo = { version: string | null; hostname: string | null };
+
+export function fetchSettings(): Promise<AppSettings> {
+  return request<AppSettings>("/api/settings");
+}
+
+/** Simpan (atau null untuk kosongkan) model default global di store server Dikstra. */
+export function saveModelDefault(
+  model: ModelRef | null,
+): Promise<{ ok: boolean; modelDefault: ModelRef | null }> {
+  return postJson("/api/settings/model", { model }) as Promise<{
+    ok: boolean;
+    modelDefault: ModelRef | null;
+  }>;
+}
+
+export function fetchConnectedIntegrations(): Promise<ConnectedIntegration[]> {
+  return request<ConnectedIntegration[]>("/api/settings/integrations");
+}
+
+/** Usage limits best-effort dari SDK (null bila provider aktif tidak menyediakannya). */
+export function fetchUsageLimits(): Promise<unknown> {
+  return request<{ limits: unknown }>("/api/settings/usage-limits").then((d) => d.limits);
+}
+
+export function fetchServerInfo(): Promise<DikstraServerInfo> {
+  return request<DikstraServerInfo>("/api/settings/server-info");
+}
+
+export function fetchShells(): Promise<{ shells: ShellOption[]; current: string | null }> {
+  return request<{ shells: ShellOption[]; current: string | null }>("/api/settings/shells");
+}
+
+/** Tulis shell default lewat config.update SDK; null mengembalikan ke default server. */
+export function saveShell(shell: string | null): Promise<unknown> {
+  return postJson("/api/settings/shell", { shell });
+}
+
+export function fetchSavedPermissions(): Promise<SavedPermission[]> {
+  return request<SavedPermission[]>("/api/settings/permissions/saved");
+}
+
+export function removeSavedPermission(id: string): Promise<unknown> {
+  return postJson("/api/settings/permissions/saved/remove", { id });
+}
+
+export function reloadConfig(): Promise<unknown> {
+  return postJson("/api/settings/reload", {});
+}
+
+/* ---------- providers & models SDK (milestone 18, ADR-018) ---------- */
+
+export type ProviderConnection =
+  | { type: "env"; name: string; status: string | null; message: string | null }
+  | {
+      type: "credential";
+      id: string;
+      label: string;
+      method: string;
+      status: string | null;
+      message: string | null;
+      active: boolean;
+    };
+
+export type ConnectedProvider = { id: string; name: string; connections: ProviderConnection[] };
+
+export type ProviderCatalogMethod = {
+  type: string;
+  id?: string;
+  label?: string;
+  form?: unknown;
+};
+
+export type ProviderCatalogEntry = { id: string; name: string; methods: ProviderCatalogMethod[] };
+
+export type SettingsModelInfo = {
+  id: string;
+  providerID: string;
+  name: string;
+  enabled: boolean;
+  status: string | null;
+  family: string | null;
+  type: string | null;
+  variants: string[];
+};
+
+export type SettingsModelsResponse = {
+  models: SettingsModelInfo[];
+  providers: Array<{ id: string; name: string }>;
+  defaultModel: ModelRef | null;
+  titleModel: string | null;
+};
+
+export function fetchConnectedProviders(): Promise<ConnectedProvider[]> {
+  return request<{ connected: ConnectedProvider[] }>("/api/settings/providers").then(
+    (d) => d.connected,
+  );
+}
+
+export function fetchProviderCatalog(q = ""): Promise<ProviderCatalogEntry[]> {
+  const qs = q.trim() ? `?q=${encodeURIComponent(q)}` : "";
+  return request<{ providers: ProviderCatalogEntry[] }>(
+    `/api/settings/providers/catalog${qs}`,
+  ).then((d) => d.providers);
+}
+
+export function connectProviderKey(
+  integrationID: string,
+  key: string,
+  answer?: Record<string, string | number | boolean | string[]>,
+): Promise<unknown> {
+  return postJson("/api/settings/providers/connect-key", {
+    integrationID,
+    key,
+    ...(answer && Object.keys(answer).length > 0 ? { answer } : {}),
+  });
+}
+
+export function activateCredential(credentialID: string): Promise<unknown> {
+  return postJson("/api/settings/providers/credential-activate", { credentialID });
+}
+
+export function removeCredential(credentialID: string): Promise<unknown> {
+  return postJson("/api/settings/providers/credential-remove", { credentialID });
+}
+
+export function fetchSettingsModels(): Promise<SettingsModelsResponse> {
+  return request<SettingsModelsResponse>("/api/settings/models");
+}
+
+export function saveTitleModel(model: string | null): Promise<{ ok: boolean; titleModel: string | null }> {
+  return postJson("/api/settings/title-model", { model }) as Promise<{
+    ok: boolean;
+    titleModel: string | null;
+  }>;
+}
+
+export function setModelDisabled(
+  providerID: string,
+  modelID: string,
+  disabled: boolean,
+): Promise<unknown> {
+  return postJson("/api/settings/model-disabled", { providerID, modelID, disabled });
+}

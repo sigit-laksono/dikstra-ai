@@ -102,6 +102,65 @@ export function DiffIcon(props: ComponentProps<"svg">) {
   );
 }
 
+/** Perisai mode Read Only (milestone 15): centang di dalam perisai. */
+export function ShieldCheckIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M8 1.8 13 3.3v4.2c0 3.3-2.2 5.4-5 6.7-2.8-1.3-5-3.4-5-6.7V3.3z" />
+      <path d="m5.7 8 1.6 1.6 3-3.2" />
+    </Svg>
+  );
+}
+
+/** Perisai mode Full Access (milestone 15): tanda seru di dalam perisai. */
+export function ShieldAlertIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M8 1.8 13 3.3v4.2c0 3.3-2.2 5.4-5 6.7-2.8-1.3-5-3.4-5-6.7V3.3z" />
+      <path d="M8 5v3.4" />
+      <path d="M8 10.4v.2" />
+    </Svg>
+  );
+}
+
+/** Chevron kiri untuk tombol kembali di halaman Pengaturan (milestone 17). */
+export function ChevronLeftIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M9.5 3.5 5 8l4.5 4.5" />
+    </Svg>
+  );
+}
+
+/** Bintang empat untuk item Models di nav Pengaturan (milestone 17). */
+export function SparkleIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M8 1.8 9.7 6.3 14.2 8 9.7 9.7 8 14.2 6.3 9.7 1.8 8 6.3 6.3z" />
+    </Svg>
+  );
+}
+
+/** Chip provider untuk item Providers di nav Pengaturan (milestone 18). */
+export function ChipIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <rect x="4.5" y="4.5" width="7" height="7" rx="1" />
+      <path d="M6.5 2.5v2M9.5 2.5v2M6.5 11.5v2M9.5 11.5v2M2.5 6.5h2M2.5 9.5h2M11.5 6.5h2M11.5 9.5h2" />
+    </Svg>
+  );
+}
+
+/** Slider pengaturan (milestone 16): dua garis dengan kenop geser. */
+export function GearIcon(props: ComponentProps<"svg">) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 5h11M2.5 11h11" />
+      <path d="M10.5 3.4v3.2M5.5 9.4v3.2" />
+    </Svg>
+  );
+}
+
 /** Ring context-window kecil (pengganti ring SVG di UI lama). Persentase dihitung pemanggil. */
 export function ContextRingIcon({
   percent,

@@ -41,14 +41,38 @@ import type {
   Workspace,
   WorkspaceFile,
 } from "./api.ts";
-import { ContextRingIcon, FolderIcon, PlusIcon } from "./icons.tsx";
+import {
+  ContextRingIcon,
+  FolderIcon,
+  PlusIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+} from "./icons.tsx";
 import type { AttachMeta, QueuedItem } from "./Thread.tsx";
 
-// Key localStorage sama persis dengan UI lama supaya pilihan agent/model di
-// origin yang sama terbawa antar-UI.
+// Key localStorage sama persis dengan UI lama supaya pilihan model di
+// origin yang sama terbawa antar-UI. Pilihan agent sengaja tidak persisten
+// (milestone 15): sesi baru selalu mulai dari Read Only.
 const LS_MODEL = "dikstra.model";
-const LS_AGENT = "dikstra.agent";
 const LS_VARIANT = "dikstra.variant";
+
+// Label mode fase 1 (ADR-015): nama ramah di atas agent bawaan OpenCode.
+// ID internal tetap "plan"/"build" di API dan database; agent primary lain
+// dari config pengguna tetap tampil dengan nama SDK-nya.
+const MODE_LABELS: Record<string, string> = {
+  plan: "Read Only",
+  build: "Full Access",
+};
+const MODE_DESCRIPTIONS: Record<string, string> = {
+  plan: "Explore and plan without editing project files.",
+  build: "Edit files and run commands without asking.",
+};
+function modeLabel(agent: AgentOption): string {
+  return MODE_LABELS[agent.id] ?? agent.name;
+}
+function modeRank(id: string): number {
+  return id === "plan" ? 0 : id === "build" ? 1 : 2;
+}
 
 const MAX_ATTACH_BYTES = 15 * 1024 * 1024;
 const MAX_ATTACHMENTS = 10;
@@ -251,14 +275,13 @@ export default function Composer(props: ComposerProps) {
   const [composerError, setComposerError] = useState<string | null>(null);
 
   const [agentsList, setAgentsList] = useState<AgentOption[]>([
-    { id: "build", name: "Build" },
     { id: "plan", name: "Plan" },
+    { id: "build", name: "Build" },
   ]);
   const [providers, setProviders] = useState<ModelProvider[]>([]);
-  const [selectedAgent, setSelectedAgent] = useState<string>(() => {
-    const saved = localStorage.getItem(LS_AGENT);
-    return saved && saved.trim() ? saved : "build";
-  });
+  // Default sesi baru selalu Read Only (ADR-015); sesi aktif menimpanya
+  // lewat sinkronisasi sessionAgent di bawah.
+  const [selectedAgent, setSelectedAgent] = useState<string>("plan");
   const [selectedModel, setSelectedModel] = useState<ModelRef | null>(() => {
     const saved = localStorage.getItem(LS_MODEL);
     return saved ? parseModelValue(saved) : null;
@@ -360,15 +383,13 @@ export default function Composer(props: ComposerProps) {
       if (!agentsList.some((a) => a.id === id)) return;
       const prevSelectedAgent = selectedAgent;
       setSelectedAgent(id);
-      localStorage.setItem(LS_AGENT, id);
       const sid = sessionIDRef.current;
       if (sid && !busyRef.current) {
         void applyToSession(() => setSessionAgent(sid, id), "mode agent").then((ok) => {
           if (!ok) {
-            // Gagal di server: picker + localStorage kembali ke pilihan lama
-            // (pesan error sudah ditampilkan applyToSession).
+            // Gagal di server: picker kembali ke pilihan lama (pesan error
+            // sudah ditampilkan applyToSession).
             setSelectedAgent(prevSelectedAgent);
-            localStorage.setItem(LS_AGENT, prevSelectedAgent);
           }
         });
       }
@@ -454,21 +475,23 @@ export default function Composer(props: ComposerProps) {
         loadedRef.current.agents = true;
         if (Array.isArray(data) && data.length) {
           setAgentsList(data);
-          const saved = localStorage.getItem(LS_AGENT);
-          if (saved && data.some((a) => a.id === saved)) {
-            setSelectedAgent(saved);
-          } else {
-            setSelectedAgent((prev) =>
-              data.some((a) => a.id === prev) ? prev : (data[0]?.id ?? "build"),
-            );
-          }
+          // Default sesi baru selalu Read Only bila tersedia (ADR-015) —
+          // pilihan lama tidak diwariskan dari localStorage. Sesi aktif
+          // menimpanya lewat efek sinkronisasi sessionAgent.
+          setSelectedAgent((prev) =>
+            data.some((a) => a.id === "plan")
+              ? "plan"
+              : data.some((a) => a.id === prev)
+                ? prev
+                : (data[0]?.id ?? "plan"),
+          );
         } else {
           setSelectedAgent((prev) =>
-            [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }].some(
+            [{ id: "plan", name: "Plan" }, { id: "build", name: "Build" }].some(
               (a) => a.id === prev,
             )
               ? prev
-              : "build",
+              : "plan",
           );
         }
       }
@@ -570,8 +593,14 @@ export default function Composer(props: ComposerProps) {
     attachmentsRef.current = [];
     mentionPathsRef.current = new Set();
     setContextUsage(null);
+    // Chat baru (sessionID → null) selalu mulai dari Read Only (ADR-015).
+    // Memilih Full Access di layar kosong ini tetap dihormati untuk sesi
+    // yang dibuat darinya; reset berikutnya terjadi di Chat baru lagi.
+    if (!sessionID && agentsList.some((a) => a.id === "plan")) {
+      setSelectedAgent("plan");
+    }
     if (sessionID) void refreshContext();
-  }, [sessionID, refreshContext]);
+  }, [sessionID, refreshContext, agentsList]);
 
   /* ---------- draft dari revert: prompt kembali saat stage, kosong saat clear ---------- */
 
@@ -831,7 +860,9 @@ export default function Composer(props: ComposerProps) {
   /* ---------- label picker ---------- */
 
   const agentLabel =
-    agentsList.find((a) => a.id === selectedAgent)?.name ?? titleCase(selectedAgent);
+    MODE_LABELS[selectedAgent] ??
+    agentsList.find((a) => a.id === selectedAgent)?.name ??
+    titleCase(selectedAgent);
   const selectedEntry = findModelEntry(selectedModel);
   const selectedVariants = selectedEntry?.variants ?? [];
   const variantLabel = selectedVariant ? titleCase(selectedVariant) : "Default";
@@ -1035,12 +1066,32 @@ export default function Composer(props: ComposerProps) {
           footerActions={
             <HStack gap={1} vAlign="center" wrap="wrap">
               <Selector
-                label="Mode agent"
+                label="Mode"
                 isLabelHidden
                 variant="ghost"
                 size="sm"
+                startIcon={
+                  selectedAgent === "plan" ? (
+                    <Icon icon={ShieldCheckIcon} />
+                  ) : selectedAgent === "build" ? (
+                    <Icon icon={ShieldAlertIcon} />
+                  ) : undefined
+                }
                 placeholder={agentLabel}
-                options={agentsList.map((a) => ({ value: a.id, label: a.name }))}
+                options={[...agentsList]
+                  .sort((a, b) => modeRank(a.id) - modeRank(b.id))
+                  .map((a) => ({
+                    value: a.id,
+                    label: modeLabel(a),
+                    ...(MODE_DESCRIPTIONS[a.id]
+                      ? { description: MODE_DESCRIPTIONS[a.id] }
+                      : {}),
+                    ...(a.id === "plan"
+                      ? { icon: <Icon icon={ShieldCheckIcon} /> }
+                      : a.id === "build"
+                        ? { icon: <Icon icon={ShieldAlertIcon} /> }
+                        : {}),
+                  }))}
                 value={selectedAgent}
                 onChange={(value) => {
                   if (value) selectAgent(value);

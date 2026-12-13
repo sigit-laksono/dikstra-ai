@@ -72,6 +72,8 @@ let workspacesPayload: Workspace[] = [];
 let removeWsCalls: string[] = [];
 let diffCalls: string[] = [];
 let sessionsCalls: string[] = [];
+let activeBySession: Record<string, boolean> = {};
+let permissionsBySession: Record<string, unknown[]> = {};
 
 beforeEach(() => {
   counters.mounts = 0;
@@ -83,6 +85,8 @@ beforeEach(() => {
   removeWsCalls = [];
   diffCalls = [];
   sessionsCalls = [];
+  activeBySession = {};
+  permissionsBySession = {};
   FakeEventSource.instances = [];
   localStorage.clear();
   vi.stubGlobal("EventSource", FakeEventSource);
@@ -148,9 +152,15 @@ beforeEach(() => {
       return jsonResponse(url.includes("archived=1") ? archivedPayload : sessionsPayload);
     }
     if (url.startsWith("/api/messages")) return jsonResponse(messagesPayload);
-    if (url.startsWith("/api/permissions")) return jsonResponse([]);
+    if (url.startsWith("/api/permissions")) {
+      const sid = new URLSearchParams(url.split("?")[1] ?? "").get("sessionID") ?? "";
+      return jsonResponse(permissionsBySession[sid] ?? []);
+    }
     if (url.startsWith("/api/inbox")) return jsonResponse([]);
-    if (url.startsWith("/api/session/active")) return jsonResponse({ active: false });
+    if (url.startsWith("/api/session/active")) {
+      const sid = new URLSearchParams(url.split("?")[1] ?? "").get("sessionID") ?? "";
+      return jsonResponse({ active: activeBySession[sid] ?? false });
+    }
     if (url.startsWith("/api/diff")) {
       diffCalls.push(url);
       return jsonResponse([]);
@@ -376,5 +386,122 @@ describe("request daftar/diff tidak ganda (milestone 12 task 3)", () => {
     console.log("SESSIONS_CALLS_ONE_WAVE=" + sessionsCalls.length + " urls=" + sessionsCalls.join(" | "));
     // Satu gelombang = aktif + arsip, bukan dua gelombang.
     expect(sessionsCalls).toHaveLength(2);
+  });
+});
+
+describe("indikator sidebar sesi background (milestone 13)", () => {
+  const sesA: SessionSummary = {
+    id: "ses_a",
+    title: "Sesi A",
+    created: 1,
+    updated: 2,
+    agent: null,
+    model: null,
+    revert: null,
+    directory: "/ws",
+  };
+  const sesB: SessionSummary = {
+    id: "ses_b",
+    title: "Sesi B",
+    created: 1,
+    updated: 2,
+    agent: null,
+    model: null,
+    revert: null,
+    directory: "/ws",
+  };
+  const historyPayload = [
+    { id: "mu1", type: "user", text: "halo indikator", time: { created: 100 } },
+    {
+      id: "ma1",
+      type: "assistant",
+      content: [{ type: "text", text: "jawaban indikator" }],
+    },
+  ];
+
+  function spinningIndicators(): Element[] {
+    return Array.from(document.querySelectorAll('[aria-label="Sedang berjalan"]'));
+  }
+
+  async function renderWithActiveA() {
+    sessionsPayload = [sesA, sesB];
+    messagesPayload = historyPayload;
+    localStorage.setItem("dikstra.session", "ses_a");
+    render(
+      <Theme theme={themes[defaultThemeSlug]} mode="light">
+        <App themeMode="light" onToggleThemeMode={() => {}} />
+      </Theme>,
+    );
+    await screen.findAllByText("Sesi B");
+    expect(await screen.findByText("halo indikator")).toBeTruthy();
+  }
+
+  it("spinner muncul untuk sesi background yang berjalan dan hilang saat settle, tanpa menyentuh sesi aktif", async () => {
+    await renderWithActiveA();
+    expect(spinningIndicators()).toHaveLength(0);
+
+    // Run sesi B (background) mulai: spinner di baris B.
+    act(() => {
+      latestEs().emit({ type: "session.execution.started", data: { sessionID: "ses_b" } });
+    });
+    await waitFor(() => expect(spinningIndicators().length).toBeGreaterThan(0));
+
+    // Run kedua berjalan bersamaan: sesi aktif A juga mulai.
+    act(() => {
+      latestEs().emit({ type: "session.execution.started", data: { sessionID: "ses_a" } });
+    });
+    await waitFor(() => expect(spinningIndicators().length).toBeGreaterThan(1));
+
+    // B settle: spinner B hilang, spinner A tetap.
+    act(() => {
+      latestEs().emit({ type: "session.idle", data: { sessionID: "ses_b" } });
+    });
+    await waitFor(() => expect(spinningIndicators().length).toBe(1));
+
+    act(() => {
+      latestEs().emit({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+    });
+    await waitFor(() => expect(spinningIndicators()).toHaveLength(0));
+  });
+
+  it("badge izin menandai sesi background yang menunggu permission, bersih saat dibalas dan saat sesinya dibuka", async () => {
+    await renderWithActiveA();
+
+    act(() => {
+      latestEs().emit({
+        type: "permission.asked",
+        data: { sessionID: "ses_b", id: "per_1", action: "shell", resources: ["*"] },
+      });
+    });
+    expect(await screen.findByText("izin")).toBeTruthy();
+
+    act(() => {
+      latestEs().emit({
+        type: "permission.replied",
+        data: { sessionID: "ses_b", requestID: "per_1", reply: "once" },
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("izin")).toBeNull());
+
+    // Minta izin lagi, lalu buka sesi B: kartunya kini di thread B sendiri,
+    // badge sidebar dibersihkan oleh transisi ganti sesi.
+    act(() => {
+      latestEs().emit({
+        type: "permission.asked",
+        data: { sessionID: "ses_b", id: "per_2", action: "shell", resources: ["*"] },
+      });
+    });
+    expect(await screen.findByText("izin")).toBeTruthy();
+    fireEvent.click(screen.getAllByText("Sesi B")[0]!);
+    await waitFor(() => expect(screen.queryByText("izin")).toBeNull());
+  });
+
+  it("muat awal memulihkan spinner dan badge izin sesi background dari server", async () => {
+    activeBySession = { ses_b: true };
+    permissionsBySession = { ses_b: [{ id: "per_9" }] };
+    await renderWithActiveA();
+
+    await waitFor(() => expect(spinningIndicators().length).toBeGreaterThan(0));
+    expect(await screen.findByText("izin")).toBeTruthy();
   });
 });
